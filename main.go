@@ -28,7 +28,7 @@ import (
 var embeddedFrontend embed.FS
 
 // version is set at compile time via -ldflags="-X main.version=..." during releases
-var version = "v0.3.0"
+var version = "v0.4.0"
 
 const defaultWorkstationPort = 8448
 

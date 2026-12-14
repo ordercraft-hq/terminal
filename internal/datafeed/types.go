@@ -36,6 +36,7 @@ type OrderBookLevel struct {
 type OrderBookDepth struct {
 	Symbol string           `json:"symbol"`
 	Time   int64            `json:"time"`
+	TimeMs int64            `json:"time_ms,omitempty"`
 	Bids   []OrderBookLevel `json:"bids"`
 	Asks   []OrderBookLevel `json:"asks"`
 }
@@ -85,11 +86,15 @@ type FootprintBar struct {
 type DeltaAggregator struct {
 	mu             sync.Mutex
 	targetStepSec  int64
+	rangeTicks     int
+	rangeSpan      float64
+	rangeEps       float64
 	tickSize       float64
 	imbalanceRatio float64 // default 3.0 (300%)
 	runningCVD     float64
 	lastPrice      float64
 	lastSide       TickSide
+	hasAuthOpen    bool
 
 	currentBar *DeltaBar
 	levelsMap  map[int64]*FootprintPriceLevel // quantized price int -> level
@@ -97,15 +102,25 @@ type DeltaAggregator struct {
 
 // NewDeltaAggregator creates a stateful delta and footprint aggregator.
 func NewDeltaAggregator(resolution string, tickSize float64) *DeltaAggregator {
-	step := ResolutionToSeconds(resolution)
-	if step <= 0 {
-		step = 60
-	}
 	if tickSize <= 0 {
 		tickSize = 0.01
 	}
+	rangeTicks, isRange := ParseRangeTicks(resolution)
+	var step int64
+	var rangeSpan, rangeEps float64
+	if isRange {
+		rangeSpan, rangeEps = rangeBreakoutThreshold(rangeTicks, tickSize)
+	} else {
+		step = ResolutionToSeconds(resolution)
+		if step <= 0 {
+			step = 60
+		}
+	}
 	return &DeltaAggregator{
 		targetStepSec:  step,
+		rangeTicks:     rangeTicks,
+		rangeSpan:      rangeSpan,
+		rangeEps:       rangeEps,
 		tickSize:       tickSize,
 		imbalanceRatio: 3.0,
 		levelsMap:      make(map[int64]*FootprintPriceLevel),
@@ -114,13 +129,24 @@ func NewDeltaAggregator(resolution string, tickSize float64) *DeltaAggregator {
 }
 
 // UpdateTick incorporates an incoming execution tick and returns the updated DeltaBar,
-// along with any completed previous DeltaBar that closed when the bucket advanced.
+// along with any completed previous DeltaBar that closed when the bar advanced.
 func (a *DeltaAggregator) UpdateTick(t TickData) (DeltaBar, *DeltaBar) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	cur, closed, _ := a.updateTickLocked(t, "", false)
+	return cur, closed
+}
 
-	bucket := (t.Time / a.targetStepSec) * a.targetStepSec
+// UpdateTickWithFootprint incorporates an incoming execution tick and optionally returns
+// both the finalized previous FootprintBar and the previous DeltaBar when a bar closes.
+func (a *DeltaAggregator) UpdateTickWithFootprint(t TickData, resolution string) (DeltaBar, *FootprintBar) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	cur, _, closedFp := a.updateTickLocked(t, resolution, true)
+	return cur, closedFp
+}
 
+func (a *DeltaAggregator) updateTickLocked(t TickData, resolution string, captureClosedFp bool) (DeltaBar, *DeltaBar, *FootprintBar) {
 	// Classify side via tick rule if unknown
 	side := t.Side
 	if side == TickSideUnknown {
@@ -148,16 +174,54 @@ func (a *DeltaAggregator) UpdateTick(t TickData) (DeltaBar, *DeltaBar) {
 	tickDelta := askVol - bidVol
 
 	var closedBar *DeltaBar
+	var closedFp *FootprintBar
 
-	if a.currentBar == nil || bucket > a.currentBar.Time {
+	var openNewBar bool
+	var newBucket int64
+
+	if a.rangeTicks > 0 {
+		if a.currentBar == nil {
+			openNewBar = true
+			newBucket = rangeMonotonicTime(t.Time, 0)
+		} else {
+			nextHigh := a.currentBar.High
+			if t.Price > nextHigh {
+				nextHigh = t.Price
+			}
+			nextLow := a.currentBar.Low
+			if t.Price < nextLow {
+				nextLow = t.Price
+			}
+			if (nextHigh - nextLow) > a.rangeSpan+a.rangeEps {
+				openNewBar = true
+				newBucket = rangeMonotonicTime(t.Time, a.currentBar.Time)
+			}
+		}
+	} else {
+		newBucket = (t.Time / a.targetStepSec) * a.targetStepSec
+		if a.currentBar == nil || newBucket > a.currentBar.Time {
+			openNewBar = true
+		} else if newBucket < a.currentBar.Time {
+			// Late or out-of-order tick (bucket < a.currentBar.Time).
+			// Drop/ignore for active bar OHLC to prevent stale ticks from corrupting current bar close.
+			return *a.currentBar, nil, nil
+		}
+	}
+
+	if openNewBar {
 		if a.currentBar != nil {
 			c := *a.currentBar
 			closedBar = &c
+			if captureClosedFp {
+				fp := a.buildFootprintBarLocked(resolution)
+				closedFp = &fp
+			}
 		}
 		// New bar
+		a.hasAuthOpen = false
 		a.runningCVD += tickDelta
 		a.currentBar = &DeltaBar{
-			Time:       bucket,
+			Time:       newBucket,
 			Open:       t.Price,
 			High:       t.Price,
 			Low:        t.Price,
@@ -171,7 +235,7 @@ func (a *DeltaAggregator) UpdateTick(t TickData) (DeltaBar, *DeltaBar) {
 			MaxDelta:   math.Max(0, tickDelta),
 		}
 		a.levelsMap = make(map[int64]*FootprintPriceLevel)
-	} else if bucket == a.currentBar.Time {
+	} else {
 		// Existing bar update
 		if t.Price > a.currentBar.High {
 			a.currentBar.High = t.Price
@@ -192,10 +256,6 @@ func (a *DeltaAggregator) UpdateTick(t TickData) (DeltaBar, *DeltaBar) {
 		if a.currentBar.Delta > a.currentBar.MaxDelta {
 			a.currentBar.MaxDelta = a.currentBar.Delta
 		}
-	} else {
-		// Late or out-of-order tick (bucket < a.currentBar.Time).
-		// Drop/ignore for active bar OHLC to prevent stale ticks from corrupting current bar close.
-		return *a.currentBar, nil
 	}
 
 	// Update footprint level
@@ -212,7 +272,7 @@ func (a *DeltaAggregator) UpdateTick(t TickData) (DeltaBar, *DeltaBar) {
 	lvl.TotalVolume += t.Volume
 	lvl.Delta = lvl.AskVolume - lvl.BidVolume
 
-	return *a.currentBar, closedBar
+	return *a.currentBar, closedBar, closedFp
 }
 
 // SyncCandle synchronizes the aggregator's active bar with the authentic OHLCV candle from the provider.
@@ -220,29 +280,60 @@ func (a *DeltaAggregator) SyncCandle(c Candle) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	bucket := (c.Time / a.targetStepSec) * a.targetStepSec
+	bucket := c.Time
+	if a.rangeTicks <= 0 && a.targetStepSec > 0 {
+		bucket = (c.Time / a.targetStepSec) * a.targetStepSec
+	}
 	if a.currentBar == nil || bucket > a.currentBar.Time {
+		openPrice := c.Open
+		if openPrice <= 0 {
+			openPrice = c.Close
+		}
+		highPrice := math.Max(c.High, math.Max(openPrice, c.Close))
+		lowPrice := c.Low
+		if lowPrice <= 0 {
+			lowPrice = math.Min(openPrice, c.Close)
+		} else {
+			if openPrice > 0 && openPrice < lowPrice {
+				lowPrice = openPrice
+			}
+			if c.Close > 0 && c.Close < lowPrice {
+				lowPrice = c.Close
+			}
+		}
 		a.currentBar = &DeltaBar{
 			Time:       bucket,
-			Open:       c.Open,
-			High:       c.High,
-			Low:        c.Low,
+			Open:       openPrice,
+			High:       highPrice,
+			Low:        lowPrice,
 			Close:      c.Close,
 			Volume:     c.Volume,
 			MinDelta:   0,
 			MaxDelta:   0,
 			Cumulative: a.runningCVD,
 		}
+		a.hasAuthOpen = c.Open > 0
 		a.levelsMap = make(map[int64]*FootprintPriceLevel)
 	} else if a.currentBar.Time == bucket {
-		a.currentBar.Open = c.Open
+		if c.Open > 0 {
+			a.currentBar.Open = c.Open
+			a.hasAuthOpen = true
+			if c.Open > a.currentBar.High {
+				a.currentBar.High = c.Open
+			}
+			if a.currentBar.Low <= 0 || c.Open < a.currentBar.Low {
+				a.currentBar.Low = c.Open
+			}
+		}
 		if c.High > a.currentBar.High {
 			a.currentBar.High = c.High
 		}
 		if c.Low < a.currentBar.Low && c.Low > 0 {
 			a.currentBar.Low = c.Low
 		}
-		a.currentBar.Close = c.Close
+		if c.Close > 0 {
+			a.currentBar.Close = c.Close
+		}
 		if c.Volume > a.currentBar.Volume {
 			a.currentBar.Volume = c.Volume
 		}
@@ -254,7 +345,10 @@ func (a *DeltaAggregator) SeedLevels(bar FootprintBar) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	bucket := (bar.Time / a.targetStepSec) * a.targetStepSec
+	bucket := bar.Time
+	if a.rangeTicks <= 0 && a.targetStepSec > 0 {
+		bucket = (bar.Time / a.targetStepSec) * a.targetStepSec
+	}
 	if a.currentBar == nil || a.currentBar.Time == bucket {
 		if a.currentBar == nil {
 			a.currentBar = &DeltaBar{
@@ -267,12 +361,26 @@ func (a *DeltaAggregator) SeedLevels(bar FootprintBar) {
 				Delta:      bar.TotalDelta,
 				Cumulative: a.runningCVD,
 			}
+			a.hasAuthOpen = bar.Candle.Open > 0
 		} else {
+			if bar.Candle.Open > 0 && !a.hasAuthOpen {
+				a.currentBar.Open = bar.Candle.Open
+				a.hasAuthOpen = true
+				if bar.Candle.Open > a.currentBar.High {
+					a.currentBar.High = bar.Candle.Open
+				}
+				if a.currentBar.Low <= 0 || bar.Candle.Open < a.currentBar.Low {
+					a.currentBar.Low = bar.Candle.Open
+				}
+			}
 			if bar.Candle.High > a.currentBar.High {
 				a.currentBar.High = bar.Candle.High
 			}
 			if bar.Candle.Low < a.currentBar.Low && bar.Candle.Low > 0 {
 				a.currentBar.Low = bar.Candle.Low
+			}
+			if bar.Candle.Volume > a.currentBar.Volume {
+				a.currentBar.Volume = bar.Candle.Volume
 			}
 		}
 		for _, lvl := range bar.Levels {
@@ -302,7 +410,10 @@ func (a *DeltaAggregator) SeedLevels(bar FootprintBar) {
 func (a *DeltaAggregator) GetFootprintBar(resolution string) FootprintBar {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	return a.buildFootprintBarLocked(resolution)
+}
 
+func (a *DeltaAggregator) buildFootprintBarLocked(resolution string) FootprintBar {
 	if a.currentBar == nil {
 		return FootprintBar{Resolution: resolution}
 	}

@@ -41,6 +41,7 @@ export type IndicatorPlotType =
   | 'line'
   | 'stepline'
   | 'histogram'
+  | 'candlestick'
   | 'cross'
   | 'circles'
   | 'band_fill'
@@ -61,6 +62,7 @@ export type IndicatorInputType =
   | 'source'
   | 'boolean'
   | 'select'
+  | 'color'
   | 'string';
 
 /**
@@ -90,6 +92,8 @@ export interface IndicatorInputSchema {
   id: string;
   name: string;
   description?: string;
+  subtext?: string;
+  requiresL2?: boolean;
   type: IndicatorInputType;
   default: IndicatorInputValue;
   min?: number;

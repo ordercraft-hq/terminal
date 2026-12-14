@@ -326,7 +326,7 @@ func (c *SafeHttpClient) Get(ctx context.Context, targetURL string, headers map[
 		return nil, 0, fmt.Errorf("failed to create request: %w", err)
 	}
 
-	req.Header.Set("User-Agent", "OrderCraft-ScriptRuntime/0.3.0")
+	req.Header.Set("User-Agent", "OrderCraft-ScriptRuntime/0.4.0")
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 	for k, v := range headers {
 		req.Header.Set(k, v)

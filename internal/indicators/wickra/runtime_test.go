@@ -23,8 +23,8 @@ func almostEqual(a, b, tol float64) bool {
 func TestCatalogIntegrity(t *testing.T) {
 	cat := DefaultCatalog()
 	count := cat.Count()
-	if count != 515 {
-		t.Fatalf("Expected 515 indicators in catalog, got %d", count)
+	if count != 519 {
+		t.Fatalf("Expected 519 indicators in catalog, got %d", count)
 	}
 
 	sma, ok := cat.GetByID("wickra.sma")
@@ -38,6 +38,23 @@ func TestCatalogIntegrity(t *testing.T) {
 	}
 
 	bb, ok := cat.GetByID("wickra.bollinger_bands")
+	kzp, okKzp := cat.GetByID("wickra.kzp")
+	if !okKzp || kzp.WasmClass != "Kzp" || !kzp.Overlay || len(kzp.Inputs) != 89 {
+		t.Fatalf("wickra.kzp not found or invalid: %+v (inputs=%d)", kzp, len(kzp.Inputs))
+	}
+	fpImb, okFpImb := cat.GetByID("wickra.footprint_imbalance_chart")
+	if !okFpImb || fpImb.WasmClass != "FootprintImbalanceChart" || !fpImb.Overlay || len(fpImb.Inputs) != 22 {
+		t.Fatalf("wickra.footprint_imbalance_chart not found or invalid: %+v (inputs=%d)", fpImb, len(fpImb.Inputs))
+	}
+	fvgIfvg, okFvgIfvg := cat.GetByID("wickra.fvg_ifvg")
+	if !okFvgIfvg || fvgIfvg.WasmClass != "FvgIfvg" || !fvgIfvg.Overlay || len(fvgIfvg.Inputs) != 35 {
+		t.Fatalf("wickra.fvg_ifvg not found or invalid: %+v (inputs=%d)", fvgIfvg, len(fvgIfvg.Inputs))
+	}
+	bigTrades, okBigTrades := cat.GetByID("wickra.big_trades")
+	if !okBigTrades || bigTrades.WasmClass != "BigTrades" || !bigTrades.Overlay || len(bigTrades.Inputs) != 21 {
+		t.Fatalf("wickra.big_trades not found or invalid: %+v (inputs=%d)", bigTrades, len(bigTrades.Inputs))
+	}
+
 	if !ok || bb.WasmClass != "BollingerBands" {
 		t.Fatalf("wickra.bollinger_bands not found or invalid: %+v", bb)
 	}

@@ -391,6 +391,35 @@ export const FootprintIcon: React.FC<BarTypeIconProps> = ({
   </svg>
 );
 
+export const HeatmapIcon: React.FC<BarTypeIconProps> = ({
+  size = 16,
+  className = '',
+  strokeWidth = 1.6,
+  ...props
+}) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth={strokeWidth}
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={className}
+    {...props}
+  >
+    {/* Horizontal L2 liquidity bands */}
+    <line x1="3" y1="6" x2="21" y2="6" strokeOpacity="0.45" />
+    <line x1="3" y1="18" x2="21" y2="18" strokeOpacity="0.45" />
+    {/* Price trace */}
+    <polyline points="3 15 8 11 13 13 20 8" />
+    {/* Trade execution bubbles */}
+    <circle cx="9" cy="11" r="2.2" fill="currentColor" fillOpacity="0.35" />
+    <circle cx="15.5" cy="11.5" r="3" fill="currentColor" fillOpacity="0.35" />
+  </svg>
+);
+
 export const BarTypeIcon: React.FC<{
   type: ChartType;
   size?: number;
@@ -426,6 +455,8 @@ export const BarTypeIcon: React.FC<{
       return <RenkoIcon size={size} className={className} strokeWidth={strokeWidth} />;
     case 'footprint':
       return <FootprintIcon size={size} className={className} strokeWidth={strokeWidth} />;
+    case 'heatmap':
+      return <HeatmapIcon size={size} className={className} strokeWidth={strokeWidth} />;
     default:
       return <CandlesIcon size={size} className={className} strokeWidth={strokeWidth} />;
   }
@@ -458,6 +489,7 @@ export const BAR_TYPE_CATEGORIES: {
     label: 'Orderflow (L2)',
     items: [
       { id: 'footprint', label: 'Footprint (Bid/Ask Clusters)', category: 'orderflow' },
+      { id: 'heatmap', label: 'Heatmap (L2 Depth)', category: 'orderflow' },
     ],
   },
   {

@@ -18,10 +18,23 @@ import (
 )
 
 const (
-	clientWriteTimeout  = 3 * time.Second
-	maxHistoryCandles   = 2000
-	maxConsecutiveDrops = 256
+	clientWriteTimeout       = 3 * time.Second
+	maxHistoryCandles        = 2000
+	maxConsecutiveDrops      = 256
+	maxTickBufferPerSymbol   = 50000
+	maxDepthBufferPerSymbol  = 7200
+	minDepthBufferStepMs     = 250
+	maxDepthLevelsPerBook    = 500
 )
+
+// HeatmapDepthFrame stores a compact timestamped order book snapshot for L2 depth heatmap backfill.
+type HeatmapDepthFrame struct {
+	Symbol string                    `json:"symbol,omitempty"`
+	Time   int64                     `json:"time"`
+	TimeMs int64                     `json:"time_ms"`
+	Bids   []datafeed.OrderBookLevel `json:"bids"`
+	Asks   []datafeed.OrderBookLevel `json:"asks"`
+}
 
 type sharedSessionKey struct {
 	topic     string
@@ -124,9 +137,18 @@ type StreamHub struct {
 	cancel          context.CancelFunc
 	mu              sync.RWMutex
 	clients         map[*HubClient]bool
-	topics          map[string]map[*HubClient]bool
-	topicCancels    map[string]context.CancelFunc
-	lastCandles     map[string]datafeed.Candle
+	topics           map[string]map[*HubClient]bool
+	topicCancels     map[string]context.CancelFunc
+	lastCandles      map[string]datafeed.Candle
+	footprintTopics  map[string]map[*HubClient]bool
+	footprintCancels map[string]context.CancelFunc
+	depthTopics      map[string]map[*HubClient]bool
+	depthCancels    map[string]context.CancelFunc
+	lastDepths      map[string]datafeed.OrderBookDepth
+	depthBuffers    map[string][]HeatmapDepthFrame
+	tickTopics      map[string]map[*HubClient]bool
+	tickCancels     map[string]context.CancelFunc
+	tickBuffers     map[string][]datafeed.TickData
 	historyCandles  map[string][]wickra.CandleData
 	sharedMu        sync.Mutex
 	sharedSessions  map[sharedSessionKey]*sharedIndicatorSession
@@ -139,6 +161,9 @@ type HubClient struct {
 	hub              *StreamHub
 	conn             *websocket.Conn
 	subs             map[string]bool // topic keys
+	footprintSubs    map[string]bool // footprint topic keys
+	depthSubs        map[string]bool // depth topic keys
+	tickSubs         map[string]bool // raw tick topic keys
 	indicatorMu      sync.Mutex
 	indicatorSubs    map[string]IndicatorSession
 	indicatorConfigs map[string][]wickra.EvalIndicatorInstance
@@ -171,9 +196,18 @@ func NewStreamHub(coordinator *datafeed.Coordinator) *StreamHub {
 		ctx:            ctx,
 		cancel:         cancel,
 		clients:        make(map[*HubClient]bool),
-		topics:         make(map[string]map[*HubClient]bool),
-		topicCancels:   make(map[string]context.CancelFunc),
-		lastCandles:    make(map[string]datafeed.Candle),
+		topics:           make(map[string]map[*HubClient]bool),
+		topicCancels:     make(map[string]context.CancelFunc),
+		lastCandles:      make(map[string]datafeed.Candle),
+		footprintTopics:  make(map[string]map[*HubClient]bool),
+		footprintCancels: make(map[string]context.CancelFunc),
+		depthTopics:      make(map[string]map[*HubClient]bool),
+		depthCancels:   make(map[string]context.CancelFunc),
+		lastDepths:     make(map[string]datafeed.OrderBookDepth),
+		depthBuffers:   make(map[string][]HeatmapDepthFrame),
+		tickTopics:     make(map[string]map[*HubClient]bool),
+		tickCancels:    make(map[string]context.CancelFunc),
+		tickBuffers:    make(map[string][]datafeed.TickData),
 		historyCandles: make(map[string][]wickra.CandleData),
 		sharedSessions: make(map[sharedSessionKey]*sharedIndicatorSession),
 	}
@@ -225,6 +259,24 @@ func (h *StreamHub) Close() {
 			cancelFn()
 		}
 		delete(h.topicCancels, key)
+	}
+	for key, cancelFn := range h.footprintCancels {
+		if cancelFn != nil {
+			cancelFn()
+		}
+		delete(h.footprintCancels, key)
+	}
+	for key, cancelFn := range h.depthCancels {
+		if cancelFn != nil {
+			cancelFn()
+		}
+		delete(h.depthCancels, key)
+	}
+	for key, cancelFn := range h.tickCancels {
+		if cancelFn != nil {
+			cancelFn()
+		}
+		delete(h.tickCancels, key)
 	}
 	clients := make([]*HubClient, 0, len(h.clients))
 	for cl := range h.clients {
@@ -295,6 +347,9 @@ func (h *StreamHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		hub:              h,
 		conn:             conn,
 		subs:             make(map[string]bool),
+		footprintSubs:    make(map[string]bool),
+		depthSubs:        make(map[string]bool),
+		tickSubs:         make(map[string]bool),
 		indicatorSubs:    make(map[string]IndicatorSession),
 		indicatorConfigs: make(map[string][]wickra.EvalIndicatorInstance),
 		send:             make(chan []byte, 2048),
@@ -510,6 +565,18 @@ func (c *HubClient) readPump(ctx context.Context) {
 			} else {
 				c.hub.unsubscribe(c, sym, res)
 			}
+		case "subscribe_footprint":
+			c.hub.subscribeFootprint(c, sym, res)
+		case "unsubscribe_footprint":
+			c.hub.unsubscribeFootprint(c, sym, res)
+		case "subscribe_depth":
+			c.hub.subscribeDepth(c, sym)
+		case "unsubscribe_depth":
+			c.hub.unsubscribeDepth(c, sym)
+		case "subscribe_ticks":
+			c.hub.subscribeTicks(c, sym)
+		case "unsubscribe_ticks":
+			c.hub.unsubscribeTicks(c, sym)
 		}
 	}
 }
@@ -887,13 +954,32 @@ func (h *StreamHub) subscribe(client *HubClient, symbol, resolution string) {
 						h.Broadcast(symCapture, resCapture, c)
 					})
 				}()
-
-				// If provider also supports L2 footprint, hook it up as well
 				if l2p, ok := provider.(datafeed.L2DataProvider); ok {
+					lastForTopic, hasLastForTopic := h.lastCandles[key]
 					go func() {
-						_ = l2p.SubscribeFootprint(subCtx, cleanSym, resCapture, func(fp datafeed.FootprintBar) {
-							h.BroadcastFootprint(symCapture, resCapture, fp)
-						})
+						if syncer, ok := l2p.(datafeed.L2CandleSyncer); ok {
+							if hasLastForTopic && lastForTopic.Open > 0 {
+								syncer.SyncCandle(cleanSym, resCapture, lastForTopic)
+							} else {
+								seedCtx, cancel := context.WithTimeout(subCtx, 5*time.Second)
+								bars, gErr := provider.GetHistory(seedCtx, cleanSym, resCapture, 0, 0, 1)
+								cancel()
+								if gErr == nil && len(bars) > 0 {
+									latest := bars[len(bars)-1]
+									syncer.SyncCandle(cleanSym, resCapture, latest)
+									if latest.Open > 0 {
+										h.mu.Lock()
+										if h.lastCandles == nil {
+											h.lastCandles = make(map[string]datafeed.Candle)
+										}
+										if _, exists := h.lastCandles[key]; !exists {
+											h.lastCandles[key] = latest
+										}
+										h.mu.Unlock()
+									}
+								}
+							}
+						}
 					}()
 				}
 			} else {
@@ -947,9 +1033,6 @@ func (h *StreamHub) unsubscribe(client *HubClient, symbol, resolution string) {
 					log.Printf("[StreamHub] Stopping subscription for %s (%s)", symbol, resCapture)
 					go func() {
 						_ = provider.Unsubscribe(cleanSym, resCapture)
-						if l2p, ok := provider.(datafeed.L2DataProvider); ok {
-							_ = l2p.UnsubscribeFootprint(cleanSym, resCapture)
-						}
 					}()
 				}
 			}
@@ -981,6 +1064,84 @@ func (h *StreamHub) removeClient(client *HubClient) {
 
 	delete(h.clients, client)
 
+	for symKey := range client.depthSubs {
+		subscribers, exists := h.depthTopics[symKey]
+		if exists {
+			delete(subscribers, client)
+			if len(subscribers) == 0 {
+				delete(h.depthTopics, symKey)
+				delete(h.lastDepths, symKey)
+				if cancelFn, ok := h.depthCancels[symKey]; ok {
+					cancelFn()
+					delete(h.depthCancels, symKey)
+				}
+				if h.coordinator != nil {
+					provider, cleanSym, err := h.coordinator.ResolveProvider(symKey)
+					if err == nil && provider != nil {
+						if l2p, ok := provider.(datafeed.L2DataProvider); ok {
+							go func(p datafeed.L2DataProvider, s string) {
+								_ = p.UnsubscribeDepth(s)
+							}(l2p, cleanSym)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	for symKey := range client.tickSubs {
+		subscribers, exists := h.tickTopics[symKey]
+		if exists {
+			delete(subscribers, client)
+			if len(subscribers) == 0 {
+				delete(h.tickTopics, symKey)
+				if cancelFn, ok := h.tickCancels[symKey]; ok {
+					cancelFn()
+					delete(h.tickCancels, symKey)
+				}
+				if h.coordinator != nil {
+					provider, cleanSym, err := h.coordinator.ResolveProvider(symKey)
+					if err == nil && provider != nil {
+						if tsp, ok := provider.(datafeed.TickStreamProvider); ok {
+							go func(p datafeed.TickStreamProvider, s string) {
+								_ = p.UnsubscribeTicks(s)
+							}(tsp, cleanSym)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	for key := range client.footprintSubs {
+		subscribers, exists := h.footprintTopics[key]
+		if exists {
+			delete(subscribers, client)
+			if len(subscribers) == 0 {
+				delete(h.footprintTopics, key)
+				if cancelFn, ok := h.footprintCancels[key]; ok {
+					cancelFn()
+					delete(h.footprintCancels, key)
+				}
+				if h.coordinator != nil {
+					parts := strings.SplitN(key, "::", 2)
+					if len(parts) == 2 {
+						sym := parts[0]
+						res := parts[1]
+						provider, cleanSym, err := h.coordinator.ResolveProvider(sym)
+						if err == nil && provider != nil {
+							if l2p, ok := provider.(datafeed.L2DataProvider); ok {
+								go func(p datafeed.L2DataProvider, s, r string) {
+									_ = p.UnsubscribeFootprint(s, r)
+								}(l2p, cleanSym, res)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
 	for key := range client.subs {
 		subscribers, exists := h.topics[key]
 		if exists {
@@ -1003,9 +1164,6 @@ func (h *StreamHub) removeClient(client *HubClient) {
 						if err == nil && provider != nil {
 							go func() {
 								_ = provider.Unsubscribe(cleanSym, res)
-								if l2p, ok := provider.(datafeed.L2DataProvider); ok {
-									_ = l2p.UnsubscribeFootprint(cleanSym, res)
-								}
 							}()
 						}
 					}
@@ -1045,6 +1203,21 @@ func sanitizeSessionPlots(raw map[string]map[string]float64) map[string]map[stri
 }
 
 func (h *StreamHub) Broadcast(symbol, resolution string, candle datafeed.Candle) {
+	if candle.Time <= 0 || candle.Close <= 0 {
+		return
+	}
+	if candle.Open <= 0 {
+		candle.Open = candle.Close
+	}
+	if candle.High <= 0 || candle.Open > candle.High || candle.Close > candle.High {
+		candle.High = math.Max(candle.High, math.Max(candle.Open, candle.Close))
+	}
+	if candle.Low <= 0 || candle.Open < candle.Low || candle.Close < candle.Low {
+		minOC := math.Min(candle.Open, candle.Close)
+		if candle.Low <= 0 || minOC < candle.Low {
+			candle.Low = minOC
+		}
+	}
 	key := h.topicKey(symbol, resolution)
 
 	cData := wickra.CandleData{
@@ -1191,12 +1364,373 @@ func (h *StreamHub) Broadcast(symbol, resolution string, candle datafeed.Candle)
 	}
 }
 
+func (h *StreamHub) depthTopicKey(symbol string) string {
+	return strings.ToUpper(strings.TrimSpace(symbol))
+}
+
+func (h *StreamHub) subscribeDepth(client *HubClient, symbol string) {
+	select {
+	case <-client.done:
+		return
+	default:
+	}
+
+	key := h.depthTopicKey(symbol)
+	if key == "" {
+		return
+	}
+
+	h.mu.Lock()
+	if !h.clients[client] {
+		h.mu.Unlock()
+		return
+	}
+	if h.depthTopics == nil {
+		h.depthTopics = make(map[string]map[*HubClient]bool)
+	}
+	if h.lastDepths == nil {
+		h.lastDepths = make(map[string]datafeed.OrderBookDepth)
+	}
+	if client.depthSubs == nil {
+		client.depthSubs = make(map[string]bool)
+	}
+	client.depthSubs[key] = true
+
+	subscribers, exists := h.depthTopics[key]
+	if !exists {
+		subscribers = make(map[*HubClient]bool)
+		h.depthTopics[key] = subscribers
+
+		if h.coordinator != nil {
+			provider, cleanSym, err := h.coordinator.ResolveProvider(symbol)
+			if err == nil && provider != nil {
+				if h.depthCancels == nil {
+					h.depthCancels = make(map[string]context.CancelFunc)
+				}
+				subCtx, subCancel := context.WithCancel(h.hubContext())
+				h.depthCancels[key] = subCancel
+
+				symCapture := symbol
+				if l2p, ok := provider.(datafeed.L2DataProvider); ok {
+					go func() {
+						_ = l2p.SubscribeDepth(subCtx, cleanSym, func(d datafeed.OrderBookDepth) {
+							h.BroadcastDepth(symCapture, d)
+						})
+					}()
+				}
+				if dp, ok := provider.(datafeed.DepthSnapshotProvider); ok {
+					go func() {
+						snapCtx, snapCancel := context.WithTimeout(subCtx, 3*time.Second)
+						defer snapCancel()
+						snap, snapErr := dp.GetDepth(snapCtx, cleanSym, 20)
+						if snapErr == nil && (len(snap.Bids) > 0 || len(snap.Asks) > 0) {
+							h.BroadcastDepth(symCapture, snap)
+						}
+					}()
+				}
+			}
+		}
+	}
+	subscribers[client] = true
+	lastDepth, hasLast := h.lastDepths[key]
+	h.mu.Unlock()
+
+	if hasLast {
+		timeMs := lastDepth.TimeMs
+		if timeMs <= 0 {
+			if lastDepth.Time > 0 {
+				timeMs = lastDepth.Time * 1000
+			} else {
+				timeMs = time.Now().UnixMilli()
+			}
+		}
+		msg := map[string]interface{}{
+			"type":   "depth",
+			"symbol": symbol,
+			"depth": map[string]interface{}{
+				"symbol":  symbol,
+				"time":    lastDepth.Time,
+				"time_ms": timeMs,
+				"bids":    lastDepth.Bids,
+				"asks":    lastDepth.Asks,
+			},
+		}
+		if data, err := json.Marshal(msg); err == nil {
+			client.trySend(data)
+		}
+	}
+}
+
+func (h *StreamHub) unsubscribeDepth(client *HubClient, symbol string) {
+	key := h.depthTopicKey(symbol)
+	if key == "" {
+		return
+	}
+
+	h.mu.Lock()
+	delete(client.depthSubs, key)
+	subscribers, exists := h.depthTopics[key]
+	if exists {
+		delete(subscribers, client)
+		if len(subscribers) == 0 {
+			delete(h.depthTopics, key)
+			delete(h.lastDepths, key)
+			if cancelFn, ok := h.depthCancels[key]; ok {
+				cancelFn()
+				delete(h.depthCancels, key)
+			}
+			if h.coordinator != nil {
+				provider, cleanSym, err := h.coordinator.ResolveProvider(symbol)
+				if err == nil && provider != nil {
+					if l2p, ok := provider.(datafeed.L2DataProvider); ok {
+						go func(p datafeed.L2DataProvider, s string) {
+							_ = p.UnsubscribeDepth(s)
+						}(l2p, cleanSym)
+					}
+				}
+			}
+		}
+	}
+	h.mu.Unlock()
+}
+
+func cloneBoundedLevels(levels []datafeed.OrderBookLevel, limit int) []datafeed.OrderBookLevel {
+	if len(levels) == 0 {
+		return nil
+	}
+	if limit > 0 && len(levels) > limit {
+		levels = levels[:limit]
+	}
+	out := make([]datafeed.OrderBookLevel, len(levels))
+	copy(out, levels)
+	return out
+}
+
+func resolveDepthTimeMs(depth datafeed.OrderBookDepth, nowMs int64) (int64, int64) {
+	timeMs := depth.TimeMs
+	timeSec := depth.Time
+	if timeMs <= 0 {
+		if timeSec > 0 && math.Abs(float64(nowMs/1000-timeSec)) <= 2 {
+			// Live second matches wall clock: keep sub-second precision for smooth Heatmap columns.
+			timeMs = nowMs
+		} else if timeSec > 0 {
+			timeMs = timeSec * 1000
+		} else {
+			timeMs = nowMs
+		}
+	}
+	if timeSec <= 0 {
+		timeSec = timeMs / 1000
+	}
+	return timeSec, timeMs
+}
+
+// BroadcastDepth delivers real-time Level 2 order book depth snapshots to subscribers
+// and records bounded historical depth columns in-memory for Heatmap backfill.
+func (h *StreamHub) BroadcastDepth(symbol string, depth datafeed.OrderBookDepth) {
+	key := h.depthTopicKey(symbol)
+	if key == "" {
+		return
+	}
+
+	nowMs := time.Now().UnixMilli()
+	timeSec, timeMs := resolveDepthTimeMs(depth, nowMs)
+	depth.Time = timeSec
+	depth.TimeMs = timeMs
+
+	frame := HeatmapDepthFrame{
+		Symbol: symbol,
+		Time:   timeSec,
+		TimeMs: timeMs,
+		Bids:   cloneBoundedLevels(depth.Bids, maxDepthLevelsPerBook),
+		Asks:   cloneBoundedLevels(depth.Asks, maxDepthLevelsPerBook),
+	}
+
+	h.mu.Lock()
+	if h.lastDepths == nil {
+		h.lastDepths = make(map[string]datafeed.OrderBookDepth)
+	}
+	h.lastDepths[key] = depth
+
+	if h.depthBuffers == nil {
+		h.depthBuffers = make(map[string][]HeatmapDepthFrame)
+	}
+	dBuf := h.depthBuffers[key]
+	bucketMs := (timeMs / minDepthBufferStepMs) * minDepthBufferStepMs
+	frame.TimeMs = bucketMs
+	if n := len(dBuf); n > 0 && dBuf[n-1].TimeMs >= bucketMs {
+		// Replace the latest quantized bucket cleanly so fast updates don't bloat history.
+		dBuf[n-1] = frame
+	} else {
+		dBuf = append(dBuf, frame)
+		if len(dBuf) > maxDepthBufferPerSymbol {
+			excess := len(dBuf) - maxDepthBufferPerSymbol
+			trimmed := make([]HeatmapDepthFrame, maxDepthBufferPerSymbol)
+			copy(trimmed, dBuf[excess:])
+			dBuf = trimmed
+		}
+	}
+	h.depthBuffers[key] = dBuf
+
+	subscribers, exists := h.depthTopics[key]
+	if !exists || len(subscribers) == 0 {
+		h.mu.Unlock()
+		return
+	}
+	clientsList := make([]*HubClient, 0, len(subscribers))
+	for cl := range subscribers {
+		clientsList = append(clientsList, cl)
+	}
+	h.mu.Unlock()
+
+	msg := map[string]interface{}{
+		"type":   "depth",
+		"symbol": symbol,
+		"depth": map[string]interface{}{
+			"symbol":  symbol,
+			"time":    depth.Time,
+			"time_ms": depth.TimeMs,
+			"bids":    depth.Bids,
+			"asks":    depth.Asks,
+		},
+	}
+	data, err := json.Marshal(msg)
+	if err != nil {
+		return
+	}
+
+	for _, cl := range clientsList {
+		cl.trySend(data)
+	}
+}
+
+// GetBufferedDepth returns recently streamed depth frames cached in-memory for the symbol.
+func (h *StreamHub) GetBufferedDepth(symbol string, fromMs, toMs int64, limit int) []HeatmapDepthFrame {
+	key := h.depthTopicKey(symbol)
+	if key == "" {
+		return nil
+	}
+
+	h.mu.RLock()
+	buf := h.depthBuffers[key]
+	if len(buf) == 0 {
+		h.mu.RUnlock()
+		return nil
+	}
+	out := make([]HeatmapDepthFrame, 0, len(buf))
+	for _, fr := range buf {
+		if fromMs > 0 && fr.TimeMs < fromMs {
+			continue
+		}
+		if toMs > 0 && fr.TimeMs > toMs {
+			continue
+		}
+		out = append(out, fr)
+	}
+	h.mu.RUnlock()
+
+	if limit > 0 && len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out
+}
+
+func (h *StreamHub) subscribeFootprint(client *HubClient, symbol, resolution string) {
+	select {
+	case <-client.done:
+		return
+	default:
+	}
+
+	key := h.topicKey(symbol, resolution)
+	if key == "::" || strings.TrimSpace(symbol) == "" {
+		return
+	}
+
+	h.mu.Lock()
+	if !h.clients[client] {
+		h.mu.Unlock()
+		return
+	}
+	if h.footprintTopics == nil {
+		h.footprintTopics = make(map[string]map[*HubClient]bool)
+	}
+	if client.footprintSubs == nil {
+		client.footprintSubs = make(map[string]bool)
+	}
+	client.footprintSubs[key] = true
+
+	subscribers, exists := h.footprintTopics[key]
+	if !exists {
+		subscribers = make(map[*HubClient]bool)
+		h.footprintTopics[key] = subscribers
+
+		if h.coordinator != nil {
+			provider, cleanSym, err := h.coordinator.ResolveProvider(symbol)
+			if err == nil && provider != nil {
+				if l2p, ok := provider.(datafeed.L2DataProvider); ok {
+					if h.footprintCancels == nil {
+						h.footprintCancels = make(map[string]context.CancelFunc)
+					}
+					subCtx, subCancel := context.WithCancel(h.hubContext())
+					h.footprintCancels[key] = subCancel
+					symCapture := symbol
+					resCapture := resolution
+					go func() {
+						_ = l2p.SubscribeFootprint(subCtx, cleanSym, resCapture, func(fp datafeed.FootprintBar) {
+							h.BroadcastFootprint(symCapture, resCapture, fp)
+						})
+					}()
+				}
+			}
+		}
+	}
+	subscribers[client] = true
+	h.mu.Unlock()
+}
+
+func (h *StreamHub) unsubscribeFootprint(client *HubClient, symbol, resolution string) {
+	key := h.topicKey(symbol, resolution)
+	if key == "" {
+		return
+	}
+
+	h.mu.Lock()
+	if client.footprintSubs != nil {
+		delete(client.footprintSubs, key)
+	}
+	subscribers, exists := h.footprintTopics[key]
+	if exists {
+		delete(subscribers, client)
+		if len(subscribers) == 0 {
+			delete(h.footprintTopics, key)
+			if cancelFn, ok := h.footprintCancels[key]; ok {
+				cancelFn()
+				delete(h.footprintCancels, key)
+			}
+			if h.coordinator != nil {
+				provider, cleanSym, err := h.coordinator.ResolveProvider(symbol)
+				if err == nil && provider != nil {
+					if l2p, ok := provider.(datafeed.L2DataProvider); ok {
+						resCapture := resolution
+						go func(p datafeed.L2DataProvider, s, r string) {
+							_ = p.UnsubscribeFootprint(s, r)
+						}(l2p, cleanSym, resCapture)
+					}
+				}
+			}
+		}
+	}
+	h.mu.Unlock()
+}
+
 // BroadcastFootprint delivers real-time Footprint cluster bars to subscribers.
 func (h *StreamHub) BroadcastFootprint(symbol, resolution string, fp datafeed.FootprintBar) {
 	key := h.topicKey(symbol, resolution)
 
 	h.mu.RLock()
-	subscribers, exists := h.topics[key]
+	lastCandle, hasLast := h.lastCandles[key]
+	subscribers, exists := h.footprintTopics[key]
 	if !exists || len(subscribers) == 0 {
 		h.mu.RUnlock()
 		return
@@ -1207,6 +1741,20 @@ func (h *StreamHub) BroadcastFootprint(symbol, resolution string, fp datafeed.Fo
 		clientsList = append(clientsList, cl)
 	}
 	h.mu.RUnlock()
+
+	// Never allow an unseeded aggregator's first-tick Open to override an authoritative L1 candle Open
+	if hasLast && lastCandle.Time == fp.Time && lastCandle.Open > 0 {
+		fp.Candle.Open = lastCandle.Open
+		if lastCandle.High > fp.Candle.High {
+			fp.Candle.High = lastCandle.High
+		}
+		if lastCandle.Low > 0 && (fp.Candle.Low <= 0 || lastCandle.Low < fp.Candle.Low) {
+			fp.Candle.Low = lastCandle.Low
+		}
+		if lastCandle.Volume > fp.Candle.Volume {
+			fp.Candle.Volume = lastCandle.Volume
+		}
+	}
 
 	msg := map[string]interface{}{
 		"type":       "footprint",
@@ -1222,4 +1770,177 @@ func (h *StreamHub) BroadcastFootprint(symbol, resolution string, fp datafeed.Fo
 	for _, cl := range clientsList {
 		cl.trySend(data)
 	}
+}
+
+func (h *StreamHub) tickTopicKey(symbol string) string {
+	return strings.ToUpper(strings.TrimSpace(symbol))
+}
+
+func (h *StreamHub) subscribeTicks(client *HubClient, symbol string) {
+	select {
+	case <-client.done:
+		return
+	default:
+	}
+
+	key := h.tickTopicKey(symbol)
+	if key == "" {
+		return
+	}
+
+	h.mu.Lock()
+	if !h.clients[client] {
+		h.mu.Unlock()
+		return
+	}
+	if h.tickTopics == nil {
+		h.tickTopics = make(map[string]map[*HubClient]bool)
+	}
+	if h.tickBuffers == nil {
+		h.tickBuffers = make(map[string][]datafeed.TickData)
+	}
+	if client.tickSubs == nil {
+		client.tickSubs = make(map[string]bool)
+	}
+	client.tickSubs[key] = true
+
+	subscribers, exists := h.tickTopics[key]
+	if !exists {
+		subscribers = make(map[*HubClient]bool)
+		h.tickTopics[key] = subscribers
+
+		if h.coordinator != nil {
+			provider, cleanSym, err := h.coordinator.ResolveProvider(symbol)
+			if err == nil && provider != nil {
+				if h.tickCancels == nil {
+					h.tickCancels = make(map[string]context.CancelFunc)
+				}
+				subCtx, subCancel := context.WithCancel(h.hubContext())
+				h.tickCancels[key] = subCancel
+
+				symCapture := symbol
+				if tsp, ok := provider.(datafeed.TickStreamProvider); ok {
+					go func() {
+						_ = tsp.SubscribeTicks(subCtx, cleanSym, func(t datafeed.TickData) {
+							h.BroadcastTick(symCapture, t)
+						})
+					}()
+				}
+			}
+		}
+	}
+	subscribers[client] = true
+	h.mu.Unlock()
+}
+
+func (h *StreamHub) unsubscribeTicks(client *HubClient, symbol string) {
+	key := h.tickTopicKey(symbol)
+	if key == "" {
+		return
+	}
+
+	h.mu.Lock()
+	delete(client.tickSubs, key)
+	subscribers, exists := h.tickTopics[key]
+	if exists {
+		delete(subscribers, client)
+		if len(subscribers) == 0 {
+			delete(h.tickTopics, key)
+			if cancelFn, ok := h.tickCancels[key]; ok {
+				cancelFn()
+				delete(h.tickCancels, key)
+			}
+			if h.coordinator != nil {
+				provider, cleanSym, err := h.coordinator.ResolveProvider(symbol)
+				if err == nil && provider != nil {
+					if tsp, ok := provider.(datafeed.TickStreamProvider); ok {
+						go func(p datafeed.TickStreamProvider, s string) {
+							_ = p.UnsubscribeTicks(s)
+						}(tsp, cleanSym)
+					}
+				}
+			}
+		}
+	}
+	h.mu.Unlock()
+}
+
+// BroadcastTick appends the execution tick to the symbol session ring buffer and relays it to subscribed WS clients.
+func (h *StreamHub) BroadcastTick(symbol string, tick datafeed.TickData) {
+	key := h.tickTopicKey(symbol)
+	if key == "" {
+		return
+	}
+	if tick.Symbol == "" {
+		tick.Symbol = symbol
+	}
+
+	h.mu.Lock()
+	if h.tickBuffers == nil {
+		h.tickBuffers = make(map[string][]datafeed.TickData)
+	}
+	buf := append(h.tickBuffers[key], tick)
+	if len(buf) > maxTickBufferPerSymbol {
+		excess := len(buf) - maxTickBufferPerSymbol
+		trimmed := make([]datafeed.TickData, maxTickBufferPerSymbol)
+		copy(trimmed, buf[excess:])
+		buf = trimmed
+	}
+	h.tickBuffers[key] = buf
+
+	subscribers, exists := h.tickTopics[key]
+	if !exists || len(subscribers) == 0 {
+		h.mu.Unlock()
+		return
+	}
+	clientsList := make([]*HubClient, 0, len(subscribers))
+	for cl := range subscribers {
+		clientsList = append(clientsList, cl)
+	}
+	h.mu.Unlock()
+
+	msg := map[string]interface{}{
+		"type":   "tick",
+		"symbol": symbol,
+		"tick":   tick,
+	}
+	data, err := json.Marshal(msg)
+	if err != nil {
+		return
+	}
+
+	for _, cl := range clientsList {
+		cl.trySend(data)
+	}
+}
+
+// GetBufferedTicks returns a snapshot of recently streamed ticks cached in-memory for the symbol.
+func (h *StreamHub) GetBufferedTicks(symbol string, from, to int64, limit int) []datafeed.TickData {
+	key := h.tickTopicKey(symbol)
+	if key == "" {
+		return nil
+	}
+
+	h.mu.RLock()
+	buf := h.tickBuffers[key]
+	if len(buf) == 0 {
+		h.mu.RUnlock()
+		return nil
+	}
+	out := make([]datafeed.TickData, 0, len(buf))
+	for _, tk := range buf {
+		if from > 0 && tk.Time < from {
+			continue
+		}
+		if to > 0 && tk.Time > to {
+			continue
+		}
+		out = append(out, tk)
+	}
+	h.mu.RUnlock()
+
+	if limit > 0 && len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out
 }

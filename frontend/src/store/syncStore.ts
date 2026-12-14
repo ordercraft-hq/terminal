@@ -5,7 +5,12 @@ import {
   type PersistStorage,
   type StorageValue,
 } from 'zustand/middleware';
-import { isTimeframeSupported, getFallbackTimeframe } from '../utils/timeframeSupport';
+import {
+  isTimeframeSupported,
+  getFallbackTimeframe,
+  isRangeTimeframe,
+  getTimeframeSortOrder,
+} from '../utils/timeframeSupport';
 import { isChartTypeSupported, getFallbackChartType } from '../utils/chartTypeSupport';
 import type {
   IndicatorInstance,
@@ -25,6 +30,7 @@ import { transport, type LayoutMetadata } from '../transport/client';
 import { checkGitHubUpdate, type UpdateCheckResult } from '../services/updateService';
 import { APP_VERSION } from '../version';
 import { DEFAULT_SCRIPT_TEMPLATE } from '../components/BottomDrawer/templates';
+import { drawingTemplateManager } from '../drawings/templates/DrawingTemplateManager';
 
 export type MagnetMode = 'none' | 'weak' | 'strong';
 export type ChartType =
@@ -41,7 +47,8 @@ export type ChartType =
   | 'high_low'
   | 'heikin_ashi'
   | 'renko'
-  | 'footprint';
+  | 'footprint'
+  | 'heatmap';
 export type CursorType = 'cross' | 'dot' | 'arrow';
 export type FavoriteItemType = DrawingToolType | CursorType;
 export type DrawingToolType =
@@ -131,6 +138,7 @@ export type RightSidebarTab =
   | 'help'
   | 'issues'
   | 'orderflow'
+  | 'heatmap'
   | null;
 
 export interface ImbalanceRule {
@@ -289,6 +297,98 @@ export const DEFAULT_ORDERFLOW_SETTINGS: OrderflowSettings = {
   volProfileValueAreaBarEnabled: true,
 };
 
+export type HeatmapPalettePreset = 'obsidian' | 'thermal' | 'viridis' | 'grayscale' | 'custom';
+export type HeatmapMarkerShape = 'circle' | 'square' | 'diamond';
+
+export interface HeatmapSettings {
+  // Liquidity Map (Level 2 Depth)
+  showDomLevels: boolean;
+  extendDomLevels: boolean;
+  showBidAskLines: boolean;
+  showLastPriceLine: boolean;
+  bidLineColor: string;
+  askLineColor: string;
+  lastPriceColor: string;
+  showCurrentBookHistogram: boolean;
+  domLevelsCount: number;
+  palette: HeatmapPalettePreset;
+  customLowColor: string;
+  customMidColor: string;
+  customHighColor: string;
+  contrastPercent: number;       // 10 - 200
+  opacityPercent: number;        // 10 - 100
+  scalingMode: 'auto' | 'manual';
+  manualMaxDepthSize: number;
+  lowerCutoffPercent: number;    // 0 - 95
+  upperCutoffPercent: number;    // 5 - 100
+  useCustomTickSize: boolean;
+  customTickSize: number;
+
+  // Trade Bubbles (Aggressor Executions)
+  showTrades: boolean;
+  markerShape: HeatmapMarkerShape;
+  markerSizingMode: 'volume' | 'fixed';
+  maxMarkerSizePx: number;
+  minTradeSize: number;
+  maxTradeSizeMode: 'auto' | 'manual';
+  manualMaxTradeSize: number;
+  markerOpacityPercent: number;  // 10 - 100
+  buyColor: string;
+  buyBorderColor: string;
+  sellColor: string;
+  sellBorderColor: string;
+  unknownColor: string;
+
+  // Display & History
+  historyDepthSec: number;       // e.g. 900, 1800, 3600, 7200
+  columnStepMs: 100 | 250 | 500 | 1000 | 2000;
+  timeGridStepSec: 0 | 10 | 30 | 60 | 300 | 900; // 0 = Auto, else seconds
+  activeSubTab: 'liquidity' | 'trades' | 'display';
+}
+
+export const DEFAULT_HEATMAP_SETTINGS: HeatmapSettings = {
+  showDomLevels: true,
+  extendDomLevels: true,
+  showBidAskLines: true,
+  showLastPriceLine: true,
+  bidLineColor: '#29b6f6',
+  askLineColor: '#e91e63',
+  lastPriceColor: '#38bdf8',
+  showCurrentBookHistogram: true,
+  domLevelsCount: 250,
+  palette: 'obsidian',
+  customLowColor: '#0e1726',
+  customMidColor: '#1d4f91',
+  customHighColor: '#ff4081',
+  contrastPercent: 75,
+  opacityPercent: 90,
+  scalingMode: 'auto',
+  manualMaxDepthSize: 250,
+  lowerCutoffPercent: 2,
+  upperCutoffPercent: 92,
+  useCustomTickSize: false,
+  customTickSize: 1,
+
+  showTrades: true,
+  markerShape: 'circle',
+  markerSizingMode: 'volume',
+  maxMarkerSizePx: 68,
+  minTradeSize: 5,
+  maxTradeSizeMode: 'auto',
+  manualMaxTradeSize: 200,
+  markerOpacityPercent: 45,
+  buyColor: '#3b82f6',
+  buyBorderColor: '#1d4ed8',
+  sellColor: '#ec4899',
+  sellBorderColor: '#9d174d',
+  unknownColor: '#787b86',
+
+  historyDepthSec: 3600,
+  columnStepMs: 500,
+  timeGridStepSec: 60,
+  activeSubTab: 'liquidity',
+};
+
 export interface WatchlistItem {
   symbol: string;
   name?: string;
@@ -388,6 +488,8 @@ export interface ChartPaneConfig {
   timezone: string;
   settings?: ChartVisualSettings;
   orderflowSettings?: OrderflowSettings;
+  heatmapSettings?: HeatmapSettings;
+  prevNonHeatmapChartType?: ChartType;
 }
 
 export interface HistorySnapshot {
@@ -496,6 +598,7 @@ export interface ChartVisualSettings {
   statusShowIndicatorValues: boolean;
   statusShowIndicatorBackground: boolean;
   statusIndicatorBgOpacity: number;
+  statusHideIndicatorsDropdown?: boolean;
 
   // Scales & Lines Tab
   scaleModeAL: string;
@@ -585,6 +688,7 @@ export const DEFAULT_CHART_SETTINGS: ChartVisualSettings = {
   statusShowIndicatorValues: true,
   statusShowIndicatorBackground: true,
   statusIndicatorBgOpacity: 50,
+  statusHideIndicatorsDropdown: false,
 
   scaleModeAL: 'Visible on mouse over',
   lockPriceToBarRatio: false,
@@ -668,6 +772,7 @@ interface SyncStoreState {
   // Layout & UI Modals
   layoutId: string;
   layoutName: string;
+  layoutVersion: number;
   layoutAutosave: boolean;
   isSavingLayout: boolean;
   lastSavedTimestamp: number | null;
@@ -812,9 +917,14 @@ interface SyncStoreState {
 
   // Orderflow & L2 Suite
   orderflowSettings: OrderflowSettings;
+  heatmapSettings: HeatmapSettings;
   hasL2Provider: boolean;
   setOrderflowSettings: (settings: Partial<OrderflowSettings>) => void;
   updatePaneOrderflowSettings: (paneId: string, partial: Partial<OrderflowSettings>) => void;
+  setHeatmapSettings: (settings: Partial<HeatmapSettings>) => void;
+  updatePaneHeatmapSettings: (paneId: string, partial: Partial<HeatmapSettings>) => void;
+  resetHeatmapSettings: (paneId?: string) => void;
+  toggleHeatmapMode: (paneId?: string) => void;
   setHasL2Provider: (hasL2: boolean) => void;
   addImbalanceRule: (rule: Omit<ImbalanceRule, 'id'>) => Promise<void>;
   updateImbalanceRule: (id: string, partial: Partial<ImbalanceRule>) => Promise<void>;
@@ -906,6 +1016,7 @@ export const DEFAULT_INDICATORS: Record<string, IndicatorInstance[]> = {
 
 export function getTimeframeSeconds(tf: string): number {
   const clean = tf.trim();
+  if (isRangeTimeframe(clean)) return 0;
   if (clean === '1s') return 1;
   if (clean === '5s') return 5;
   if (clean === '15s') return 15;
@@ -1003,6 +1114,35 @@ function createSnapshot(state: SyncStoreState, description: string): HistorySnap
   };
 }
 
+const FAVORITES_BACKUP_KEY = 'ordercraft_favorite_drawing_tools_v1';
+
+function saveFavoritesBackup(tools: FavoriteItemType[], show: boolean): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(FAVORITES_BACKUP_KEY, JSON.stringify({ tools, show }));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function loadFavoritesBackup(): { tools: FavoriteItemType[]; show: boolean } | null {
+  if (typeof localStorage === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(FAVORITES_BACKUP_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { tools?: unknown; show?: unknown };
+    if (Array.isArray(parsed?.tools)) {
+      return {
+        tools: parsed.tools.filter((t): t is FavoriteItemType => typeof t === 'string'),
+        show: typeof parsed.show === 'boolean' ? parsed.show : true,
+      };
+    }
+  } catch {
+    // Ignore malformed JSON
+  }
+  return null;
+}
+
 function buildLayoutPayload(state: SyncStoreState) {
   return {
     version: 2,
@@ -1011,6 +1151,7 @@ function buildLayoutPayload(state: SyncStoreState) {
     activePaneId: state.activePaneId,
     panes: state.panes,
     orderflowSettings: state.orderflowSettings,
+    heatmapSettings: state.heatmapSettings,
     indicators: state.indicators,
     chartSettings: state.chartSettings,
     symbol: state.symbol,
@@ -1022,6 +1163,9 @@ function buildLayoutPayload(state: SyncStoreState) {
     crosshairLock: state.crosshairLock,
     dateRangeLock: state.dateRangeLock,
     trackTimeLock: state.trackTimeLock,
+    favoriteDrawingTools: state.favoriteDrawingTools,
+    showFavoriteDrawingsBar: state.showFavoriteDrawingsBar,
+    drawingLastUsedSettings: drawingTemplateManager.exportLastUsedRecord(),
     timestamp: Date.now(),
   };
 }
@@ -1334,6 +1478,7 @@ export const useSyncStore = create<SyncStoreState>()(
 
       layoutId: 'default_layout',
       layoutName: 'Main Workspace',
+      layoutVersion: 0,
       layoutAutosave: true,
       isSavingLayout: false,
       lastSavedTimestamp: null,
@@ -1532,6 +1677,7 @@ export const useSyncStore = create<SyncStoreState>()(
                 timeframe: nextActivePane.timeframe,
                 chartType: validCt,
                 orderflowSettings: nextOrderflowSettings,
+                heatmapSettings: nextActivePane.heatmapSettings || state.heatmapSettings,
                 panes: updatedPanes,
                 indicators: updatedIndicators,
               };
@@ -1575,6 +1721,7 @@ export const useSyncStore = create<SyncStoreState>()(
               timeframe: updatedPane.timeframe,
               chartType: validCt,
               orderflowSettings: updatedPane.orderflowSettings || state.orderflowSettings,
+              heatmapSettings: updatedPane.heatmapSettings || state.heatmapSettings,
               panes: validCt !== pane.chartType
                 ? { ...state.panes, [activePaneId]: updatedPane }
                 : state.panes,
@@ -1697,7 +1844,11 @@ export const useSyncStore = create<SyncStoreState>()(
       setTimeframe: (newTimeframe) => {
         if (!newTimeframe) return;
         const activeId = get().activePaneId || 'pane-1';
-        const activeSymbol = get().panes[activeId]?.symbol || get().symbol;
+        const activePane = get().panes[activeId];
+        if ((activePane?.chartType || get().chartType) === 'heatmap') {
+          return;
+        }
+        const activeSymbol = activePane?.symbol || get().symbol;
         if (newTimeframe === get().timeframe) return;
         if (!isTimeframeSupported(activeSymbol, newTimeframe).supported) {
           return;
@@ -1745,6 +1896,10 @@ export const useSyncStore = create<SyncStoreState>()(
             chartType,
             timezone: state.timezone,
           };
+          const prevNonHeatmap =
+            chartType === 'heatmap'
+              ? (cur.chartType !== 'heatmap' ? cur.chartType : (cur.prevNonHeatmapChartType || 'candles'))
+              : cur.prevNonHeatmapChartType;
           return {
             chartType,
             panes: {
@@ -1752,6 +1907,7 @@ export const useSyncStore = create<SyncStoreState>()(
               [activeId]: {
                 ...cur,
                 chartType,
+                prevNonHeatmapChartType: prevNonHeatmap,
                 orderflowSettings: {
                   ...(cur.orderflowSettings || state.orderflowSettings),
                   enabled: chartType === 'footprint',
@@ -1964,9 +2120,10 @@ export const useSyncStore = create<SyncStoreState>()(
       },
 
       setLayout: (layoutId, layoutName) =>
-        set({
+        set((state) => ({
           layoutId,
           layoutName,
+          layoutVersion: (state.layoutVersion || 0) + 1,
           drawings: [],
           loadedSymbols: {},
           deletedDrawingIds: {},
@@ -1976,7 +2133,7 @@ export const useSyncStore = create<SyncStoreState>()(
           canRedo: false,
           undoDescription: null,
           redoDescription: null,
-        }),
+        })),
       saveCurrentLayout: async () => {
         const state = get();
         const payload = buildLayoutPayload(state);
@@ -2053,6 +2210,16 @@ export const useSyncStore = create<SyncStoreState>()(
                 });
               }
 
+              const activeHm = parsed.heatmapSettings || parsed.panes?.[targetPaneId]?.heatmapSettings;
+              if (activeHm) {
+                set({
+                  heatmapSettings: {
+                    ...DEFAULT_HEATMAP_SETTINGS,
+                    ...activeHm,
+                  },
+                });
+              }
+
               // 3. Indicators (All Panes) — Migrated losslessly for multi-state regime lines
               if (parsed.indicators && typeof parsed.indicators === 'object') {
                 const migrated = migrateIndicatorsRecord(
@@ -2089,6 +2256,24 @@ export const useSyncStore = create<SyncStoreState>()(
                 dateRangeLock: Boolean(parsed.dateRangeLock),
                 trackTimeLock: Boolean(parsed.trackTimeLock),
               });
+
+              // 6b. Favorite Drawing Tools (only restore from backend if non-empty or local backup doesn't have tools)
+              if (Array.isArray(parsed.favoriteDrawingTools)) {
+                const curFavs = get().favoriteDrawingTools;
+                const backupFavs = loadFavoritesBackup();
+                if (parsed.favoriteDrawingTools.length > 0 && curFavs.length === 0 && !backupFavs) {
+                  set({
+                    favoriteDrawingTools: parsed.favoriteDrawingTools as FavoriteItemType[],
+                    showFavoriteDrawingsBar:
+                      typeof parsed.showFavoriteDrawingsBar === 'boolean'
+                        ? parsed.showFavoriteDrawingsBar
+                        : true,
+                  });
+                }
+              }
+              if (parsed.drawingLastUsedSettings && typeof parsed.drawingLastUsedSettings === 'object') {
+                drawingTemplateManager.importLastUsedRecord(parsed.drawingLastUsedSettings);
+              }
             } catch (parseErr) {
               console.warn('Failed to parse layout content JSON:', parseErr);
             }
@@ -2246,7 +2431,7 @@ export const useSyncStore = create<SyncStoreState>()(
       setPinnedTimeframes: (pinnedTimeframes) =>
         set({
           pinnedTimeframes: [...pinnedTimeframes].sort(
-            (a, b) => getTimeframeSeconds(a) - getTimeframeSeconds(b)
+            (a, b) => getTimeframeSortOrder(a) - getTimeframeSortOrder(b)
           ),
         }),
       togglePinTimeframe: (tf) =>
@@ -2255,7 +2440,7 @@ export const useSyncStore = create<SyncStoreState>()(
           const next = exists
             ? state.pinnedTimeframes.filter((t) => t !== tf)
             : [...state.pinnedTimeframes, tf];
-          next.sort((a, b) => getTimeframeSeconds(a) - getTimeframeSeconds(b));
+          next.sort((a, b) => getTimeframeSortOrder(a) - getTimeframeSortOrder(b));
           return { pinnedTimeframes: next };
         }),
       togglePinChartType: (ct) =>
@@ -2270,21 +2455,39 @@ export const useSyncStore = create<SyncStoreState>()(
         set((state) => ({ showCountdownToBarClose: !state.showCountdownToBarClose })),
 
       // Starred / Favorite Drawings Bar
-      favoriteDrawingTools: [] as FavoriteItemType[],
-      showFavoriteDrawingsBar: true,
-      toggleFavoriteDrawingTool: (tool) =>
+      favoriteDrawingTools: (loadFavoritesBackup()?.tools ?? []) as FavoriteItemType[],
+      showFavoriteDrawingsBar: loadFavoritesBackup()?.show ?? true,
+      toggleFavoriteDrawingTool: (tool) => {
         set((state) => {
           const exists = state.favoriteDrawingTools.includes(tool);
           const next = exists
             ? state.favoriteDrawingTools.filter((t) => t !== tool)
             : [...state.favoriteDrawingTools, tool];
           const shouldShow = !exists ? true : state.showFavoriteDrawingsBar;
+          saveFavoritesBackup(next, shouldShow);
           return { favoriteDrawingTools: next, showFavoriteDrawingsBar: shouldShow };
-        }),
-      setFavoriteDrawingTools: (tools) => set({ favoriteDrawingTools: tools }),
-      toggleShowFavoriteDrawingsBar: () =>
-        set((state) => ({ showFavoriteDrawingsBar: !state.showFavoriteDrawingsBar })),
-      setShowFavoriteDrawingsBar: (show) => set({ showFavoriteDrawingsBar: show }),
+        });
+        queueMicrotask(() => flushPersistedWorkspaceStorage());
+      },
+      setFavoriteDrawingTools: (tools) => {
+        const show = get().showFavoriteDrawingsBar;
+        saveFavoritesBackup(tools, show);
+        set({ favoriteDrawingTools: tools });
+        queueMicrotask(() => flushPersistedWorkspaceStorage());
+      },
+      toggleShowFavoriteDrawingsBar: () => {
+        set((state) => {
+          const nextShow = !state.showFavoriteDrawingsBar;
+          saveFavoritesBackup(state.favoriteDrawingTools, nextShow);
+          return { showFavoriteDrawingsBar: nextShow };
+        });
+        queueMicrotask(() => flushPersistedWorkspaceStorage());
+      },
+      setShowFavoriteDrawingsBar: (show) => {
+        saveFavoritesBackup(get().favoriteDrawingTools, show);
+        set({ showFavoriteDrawingsBar: show });
+        queueMicrotask(() => flushPersistedWorkspaceStorage());
+      },
 
       // Technical Indicators
       indicators: {
@@ -2535,6 +2738,7 @@ export const useSyncStore = create<SyncStoreState>()(
 
       // Orderflow & L2 Suite
       orderflowSettings: DEFAULT_ORDERFLOW_SETTINGS,
+      heatmapSettings: DEFAULT_HEATMAP_SETTINGS,
       hasL2Provider: false,
       setOrderflowSettings: (settings: Partial<OrderflowSettings>) => {
         set((state) => {
@@ -2617,6 +2821,75 @@ export const useSyncStore = create<SyncStoreState>()(
         triggerDebouncedLayoutSave();
       },
       setHasL2Provider: (hasL2: boolean) => set({ hasL2Provider: hasL2 }),
+      setHeatmapSettings: (settings: Partial<HeatmapSettings>) => {
+        const activeId = get().activePaneId || 'pane-1';
+        get().updatePaneHeatmapSettings(activeId, settings);
+      },
+      updatePaneHeatmapSettings: (paneId: string, partial: Partial<HeatmapSettings>) => {
+        set((state) => {
+          const curPane = state.panes[paneId] || DEFAULT_PANES[paneId] || {
+            id: paneId,
+            symbol: state.symbol,
+            timeframe: state.timeframe,
+            chartType: state.chartType,
+            timezone: state.timezone,
+          };
+          const curSettings = curPane.heatmapSettings || state.heatmapSettings;
+          const nextSettings = { ...curSettings, ...partial };
+          const isActive = (state.activePaneId || 'pane-1') === paneId;
+          return {
+            heatmapSettings: isActive ? nextSettings : state.heatmapSettings,
+            panes: {
+              ...state.panes,
+              [paneId]: {
+                ...curPane,
+                heatmapSettings: nextSettings,
+              },
+            },
+          };
+        });
+        triggerDebouncedLayoutSave();
+      },
+      resetHeatmapSettings: (paneId?: string) => {
+        const targetId = paneId || get().activePaneId || 'pane-1';
+        get().updatePaneHeatmapSettings(targetId, { ...DEFAULT_HEATMAP_SETTINGS });
+      },
+      toggleHeatmapMode: (paneId?: string) => {
+        const targetId = paneId || get().activePaneId || 'pane-1';
+        const state = get();
+        const pane = state.panes[targetId] || DEFAULT_PANES[targetId] || {
+          id: targetId,
+          symbol: state.symbol,
+          timeframe: state.timeframe,
+          chartType: state.chartType,
+          timezone: state.timezone,
+        };
+        const isCurrentlyHeatmap = pane.chartType === 'heatmap';
+        if (isCurrentlyHeatmap) {
+          const rawRestore =
+            pane.prevNonHeatmapChartType && pane.prevNonHeatmapChartType !== 'heatmap'
+              ? pane.prevNonHeatmapChartType
+              : 'candles';
+          const restoredCt = getFallbackChartType(pane.symbol, rawRestore);
+          if (targetId === (state.activePaneId || 'pane-1')) {
+            state.setChartType(restoredCt);
+          } else {
+            state.updatePaneConfig(targetId, { chartType: restoredCt });
+          }
+          return;
+        }
+        if (!isChartTypeSupported(pane.symbol, 'heatmap').supported) {
+          return;
+        }
+        if (targetId === (state.activePaneId || 'pane-1')) {
+          state.setChartType('heatmap');
+        } else {
+          state.updatePaneConfig(targetId, {
+            prevNonHeatmapChartType: pane.chartType,
+            chartType: 'heatmap',
+          });
+        }
+      },
       addImbalanceRule: async (ruleInput) => {
         const newRule: ImbalanceRule = {
           ...ruleInput,
@@ -3134,6 +3407,15 @@ export const useSyncStore = create<SyncStoreState>()(
               state.favoriteIndicators as string[]
             );
           }
+          const favBackup = loadFavoritesBackup();
+          if (
+            favBackup &&
+            (!Array.isArray(state.favoriteDrawingTools) ||
+              (state.favoriteDrawingTools as unknown[]).length === 0)
+          ) {
+            state.favoriteDrawingTools = favBackup.tools;
+            state.showFavoriteDrawingsBar = favBackup.show;
+          }
         }
         return state as unknown as SyncStoreState;
       },
@@ -3172,6 +3454,7 @@ export const useSyncStore = create<SyncStoreState>()(
         activeWatchlistId: state.activeWatchlistId,
         watchlistTableSettings: state.watchlistTableSettings,
         orderflowSettings: state.orderflowSettings,
+        heatmapSettings: state.heatmapSettings,
         alerts: state.alerts,
         alertLogs: state.alertLogs,
       }),

@@ -54,3 +54,20 @@ type L2DataProvider interface {
 	SubscribeFootprint(ctx context.Context, symbol, resolution string, onFootprint func(f FootprintBar)) error
 	UnsubscribeFootprint(symbol, resolution string) error
 }
+
+// TickStreamProvider is optionally implemented by providers that stream real-time market execution ticks.
+type TickStreamProvider interface {
+	SubscribeTicks(ctx context.Context, symbol string, onTick func(t TickData)) error
+	UnsubscribeTicks(symbol string) error
+}
+
+// TickHistoryProvider is optionally implemented by providers that support historical tick retrieval.
+type TickHistoryProvider interface {
+	GetTickHistory(ctx context.Context, symbol string, from, to int64, limit int) ([]TickData, error)
+}
+
+// L2CandleSyncer is optionally implemented by L2 providers that aggregate live ticks
+// so callers (e.g., StreamHub) can seed/sync authoritative L1 bar Open prices.
+type L2CandleSyncer interface {
+	SyncCandle(symbol, resolution string, candle Candle)
+}

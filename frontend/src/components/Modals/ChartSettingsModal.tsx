@@ -331,6 +331,7 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({ isOpen, 
   }, [isOpen]);
 
   const rafIdRef = useRef<number | null>(null);
+  const dragBoundsRef = useRef<{ maxX: number; maxY: number }>({ maxX: 800, maxY: 400 });
 
   // Header drag event handler
   const handleDragStart = (e: React.PointerEvent) => {
@@ -348,6 +349,12 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({ isOpen, 
     try {
       (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     } catch {}
+    const modalW = modalRef.current?.offsetWidth || 590;
+    const modalH = modalRef.current?.offsetHeight || 550;
+    dragBoundsRef.current = {
+      maxX: Math.max(8, window.innerWidth - modalW - 8),
+      maxY: Math.max(8, window.innerHeight - modalH - 8),
+    };
     setIsDragging(true);
     isDraggingRef.current = true;
     dragStartMouseRef.current = { x: e.clientX, y: e.clientY };
@@ -361,8 +368,11 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({ isOpen, 
       if (!isDraggingRef.current) return;
       const dx = e.clientX - dragStartMouseRef.current.x;
       const dy = e.clientY - dragStartMouseRef.current.y;
-      const clamped = getClampedPos(dragStartPosRef.current.x + dx, dragStartPosRef.current.y + dy);
-      currentPosRef.current = clamped;
+      const { maxX, maxY } = dragBoundsRef.current;
+      currentPosRef.current = {
+        x: Math.max(8, Math.min(maxX, dragStartPosRef.current.x + dx)),
+        y: Math.max(8, Math.min(maxY, dragStartPosRef.current.y + dy)),
+      };
       if (!rafIdRef.current) {
         rafIdRef.current = requestAnimationFrame(() => {
           rafIdRef.current = null;
@@ -927,6 +937,16 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({ isOpen, 
                           className="w-full h-2 rounded bg-gradient-to-r from-[#1e222d] to-[#2962ff] accent-[#2962ff] cursor-pointer appearance-none"
                         />
                       </div>
+                    </div>
+
+                    <div>
+                      <ProCheckbox
+                        checked={localSettings.statusHideIndicatorsDropdown === true}
+                        onChange={(val) =>
+                          handleUpdate({ statusHideIndicatorsDropdown: val })
+                        }
+                        label="Hide indicators in dropdown"
+                      />
                     </div>
                   </div>
                 </div>

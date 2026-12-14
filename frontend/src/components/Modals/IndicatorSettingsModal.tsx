@@ -13,6 +13,7 @@ import type {
 } from '../../indicators/types';
 import { X, ChevronDown, Layers, Sliders, Info, HelpCircle } from 'lucide-react';
 import { ColorPickerPopover } from '../Common/ColorPickerPopover';
+import { isChartTypeSupported } from '../../utils/chartTypeSupport';
 
 type TabType = 'inputs' | 'style' | 'visibility';
 
@@ -22,6 +23,8 @@ export const IndicatorSettingsModal: React.FC = () => {
   const paneId = activeSettings?.paneId ?? '';
   const indicatorId = activeSettings?.indicatorId ?? '';
   const paneIndicators = useSyncStore((s) => (paneId ? s.indicators[paneId] : undefined));
+  const paneSymbol = useSyncStore((s) => (paneId ? s.panes[paneId]?.symbol : s.symbol) || s.symbol);
+  const paneHasL2 = isChartTypeSupported(paneSymbol, 'footprint').supported;
   const updateIndicatorInputs = useSyncStore((s) => s.updateIndicatorInputs);
   const updateIndicatorStyles = useSyncStore((s) => s.updateIndicatorStyles);
   const updateIndicatorBands = useSyncStore((s) => s.updateIndicatorBands);
@@ -146,7 +149,15 @@ export const IndicatorSettingsModal: React.FC = () => {
         visibility: indicator.visibility ? { ...indicator.visibility } : undefined,
       };
       originalSnapshotRef.current = snap;
-      setLocalInputs(snap.inputs);
+      const syncedInputs = { ...snap.inputs };
+      if (!paneHasL2 && def?.inputSchemas) {
+        for (const schema of def.inputSchemas) {
+          if (schema.requiresL2) {
+            syncedInputs[schema.id] = false;
+          }
+        }
+      }
+      setLocalInputs(syncedInputs);
       setLocalStyles(snap.styles);
       setLocalBands(snap.bands || (def?.defaultBands ? JSON.parse(JSON.stringify(def.defaultBands)) : []));
       const rawLevels = snap.levels || (def?.defaultLevels ? JSON.parse(JSON.stringify(def.defaultLevels)) : []);
@@ -200,6 +211,8 @@ export const IndicatorSettingsModal: React.FC = () => {
   const dragStartMouseRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const dragStartPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const currentPosRef = useRef<{ x: number; y: number }>(getInitialCenterPos());
+  const dragBoundsRef = useRef<{ maxX: number; maxY: number }>({ maxX: 800, maxY: 400 });
+  const rafIdRef = useRef<number | null>(null);
 
   // Re-center when modal newly opens
   const wasOpenRef = useRef(false);
@@ -218,53 +231,87 @@ export const IndicatorSettingsModal: React.FC = () => {
     wasOpenRef.current = isOpen;
   }, [isOpen]);
 
-  // Drag listeners
+  // Smooth rAF-batched drag listeners without synchronous layout thrashing
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isDragging) return;
+
+    const flushPos = () => {
+      rafIdRef.current = null;
+      if (modalRef.current) {
+        modalRef.current.style.left = `${currentPosRef.current.x}px`;
+        modalRef.current.style.top = `${currentPosRef.current.y}px`;
+      }
+    };
 
     const onPointerMove = (e: PointerEvent) => {
       if (!isDraggingRef.current) return;
       const dx = e.clientX - dragStartMouseRef.current.x;
       const dy = e.clientY - dragStartMouseRef.current.y;
-      const nextX = dragStartPosRef.current.x + dx;
-      const nextY = dragStartPosRef.current.y + dy;
-
-      const modalW = modalRef.current?.offsetWidth || 380;
-      const modalH = modalRef.current?.offsetHeight || 520;
-      const winW = window.innerWidth;
-      const winH = window.innerHeight;
-      const clampedX = Math.max(8, Math.min(winW - modalW - 8, nextX));
-      const clampedY = Math.max(8, Math.min(winH - modalH - 8, nextY));
+      const { maxX, maxY } = dragBoundsRef.current;
+      const clampedX = Math.max(8, Math.min(maxX, dragStartPosRef.current.x + dx));
+      const clampedY = Math.max(8, Math.min(maxY, dragStartPosRef.current.y + dy));
 
       currentPosRef.current = { x: clampedX, y: clampedY };
-      if (modalRef.current) {
-        modalRef.current.style.left = `${clampedX}px`;
-        modalRef.current.style.top = `${clampedY}px`;
+      if (!rafIdRef.current) {
+        rafIdRef.current = requestAnimationFrame(flushPos);
       }
     };
 
-    const onPointerUp = () => {
+    const onPointerUp = (e: PointerEvent) => {
+      if (rafIdRef.current) {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+      try {
+        if (headerRef.current?.hasPointerCapture?.(e.pointerId)) {
+          headerRef.current.releasePointerCapture(e.pointerId);
+        }
+        (e.target as HTMLElement)?.releasePointerCapture?.(e.pointerId);
+      } catch {}
       if (isDraggingRef.current) {
         isDraggingRef.current = false;
         setIsDragging(false);
-        setPos(currentPosRef.current);
+        const finalPos = { ...currentPosRef.current };
+        setPos(finalPos);
+        if (modalRef.current) {
+          modalRef.current.style.left = `${finalPos.x}px`;
+          modalRef.current.style.top = `${finalPos.y}px`;
+        }
       }
     };
 
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerUp);
     return () => {
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
+      if (rafIdRef.current) {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
     };
-  }, [isOpen]);
+  }, [isDragging]);
 
   const handleHeaderPointerDown = (e: React.PointerEvent) => {
-    if ((e.target as HTMLElement).closest('button')) return;
+    const target = e.target as HTMLElement;
+    if (target.closest('button') || target.closest('input')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    try {
+      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    } catch {}
+    const modalW = modalRef.current?.offsetWidth || 380;
+    const modalH = modalRef.current?.offsetHeight || 520;
+    dragBoundsRef.current = {
+      maxX: Math.max(8, window.innerWidth - modalW - 8),
+      maxY: Math.max(8, window.innerHeight - modalH - 8),
+    };
     isDraggingRef.current = true;
-    setIsDragging(true);
     dragStartMouseRef.current = { x: e.clientX, y: e.clientY };
-    dragStartPosRef.current = { ...pos };
+    dragStartPosRef.current = { ...currentPosRef.current };
+    setIsDragging(true);
   };
 
   if (!isOpen || !indicator || !def) return null;
@@ -454,6 +501,14 @@ export const IndicatorSettingsModal: React.FC = () => {
       // Fallback to factory defaults
     }
 
+    if (!paneHasL2 && def?.inputSchemas) {
+      for (const schema of def.inputSchemas) {
+        if (schema.requiresL2) {
+          nextInputs[schema.id] = false;
+        }
+      }
+    }
+
     setLocalInputs(nextInputs);
     setLocalStyles(nextStyles);
     if (nextBands) setLocalBands(nextBands);
@@ -517,12 +572,18 @@ export const IndicatorSettingsModal: React.FC = () => {
       ref={modalRef}
       style={{
         position: 'fixed',
-        left: `${pos.x}px`,
-        top: `${pos.y}px`,
+        left: `${isDragging ? currentPosRef.current.x : pos.x}px`,
+        top: `${isDragging ? currentPosRef.current.y : pos.y}px`,
+        willChange: isDragging ? 'left, top' : 'auto',
+        touchAction: 'none',
         zIndex: 9999,
         cursor: isDragging ? 'grabbing' : 'default',
       }}
-      className="w-[380px] rounded-xl border border-[#2a2e39] bg-[#1e222d] shadow-2xl overflow-hidden select-none animate-in fade-in zoom-in-95 duration-100 flex flex-col font-sans"
+      onPointerDown={(e) => e.stopPropagation()}
+      onClick={(e) => e.stopPropagation()}
+      className={`w-[380px] rounded-xl border border-[#2a2e39] bg-[#1e222d] shadow-2xl overflow-hidden select-none flex flex-col font-sans ${
+        isDragging ? '' : 'animate-in fade-in zoom-in-95 duration-100'
+      }`}
     >
       {/* Header — Clean title + X close button (matching Image 6 & 7) */}
       <div
@@ -589,9 +650,18 @@ export const IndicatorSettingsModal: React.FC = () => {
                     schema.id === 'sigma' ||
                     Boolean(schema.description && schema.description !== schema.name);
 
+                  const l2Disabled = Boolean(schema.requiresL2 && !paneHasL2);
+
                   return (
                     <div key={schema.id} className="flex items-center justify-between gap-4">
-                      <label className="text-xs text-[#d1d4dc] font-normal">{schema.name}</label>
+                      <div className="flex flex-col">
+                        <label className="text-xs text-[#d1d4dc] font-normal">{schema.name}</label>
+                        {schema.subtext && (
+                          <div className="text-[10px] text-[#787b86] leading-tight mt-0.5">
+                            {schema.subtext}
+                          </div>
+                        )}
+                      </div>
                       {isNumeric ? (
                         <div className="flex items-center gap-2">
                           <input
@@ -622,19 +692,37 @@ export const IndicatorSettingsModal: React.FC = () => {
                           )}
                         </div>
                       ) : schema.type === 'boolean' ? (
-                        <label className="relative inline-flex items-center cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={Boolean(rawVal)}
-                            onChange={(e) => handleInputChange(schema.id, e.target.checked)}
-                            className="rounded border-[#363a45] bg-[#131722] text-[#2962ff] focus:ring-0 cursor-pointer w-4 h-4"
-                          />
-                        </label>
+                        <div className="flex items-center gap-2">
+                          <label
+                            className={`relative inline-flex items-center ${
+                              l2Disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              disabled={l2Disabled}
+                              checked={l2Disabled ? false : Boolean(rawVal)}
+                              onChange={(e) => {
+                                if (l2Disabled) return;
+                                handleInputChange(schema.id, e.target.checked);
+                              }}
+                              className="rounded border-[#363a45] bg-[#131722] text-[#2962ff] focus:ring-0 cursor-pointer disabled:cursor-not-allowed w-4 h-4"
+                            />
+                          </label>
+                          {hasInfo && (
+                            <div
+                              title={schema.description || schema.name}
+                              className="text-[#787b86] hover:text-[#d1d4dc] cursor-help"
+                            >
+                              <Info size={13} />
+                            </div>
+                          )}
+                        </div>
                       ) : schema.type === 'source' ? (
                         <select
                           value={String(rawVal)}
                           onChange={(e) => handleInputChange(schema.id, e.target.value)}
-                          className="w-32 px-2.5 py-1.5 rounded bg-[#131722] border border-[#2a2e39] hover:border-[#363a45] text-xs text-white focus:outline-none focus:border-[#2962ff] cursor-pointer"
+                          className="w-44 px-2.5 py-1.5 rounded bg-[#131722] border border-[#2a2e39] hover:border-[#363a45] text-xs text-white focus:outline-none focus:border-[#2962ff] cursor-pointer"
                         >
                           {(schema.options && schema.options.length > 0
                             ? schema.options
@@ -645,25 +733,78 @@ export const IndicatorSettingsModal: React.FC = () => {
                             </option>
                           ))}
                         </select>
+                      ) : schema.type === 'color' ? (
+                        <div className="flex items-center gap-2">
+                          <ColorPickerPopover
+                            color={String(rawVal)}
+                            onChange={(c) => handleInputChange(schema.id, c)}
+                            title={schema.name}
+                          />
+                          {hasInfo && (
+                            <div
+                              title={schema.description || schema.name}
+                              className="text-[#787b86] hover:text-[#d1d4dc] cursor-help"
+                            >
+                              <Info size={13} />
+                            </div>
+                          )}
+                        </div>
                       ) : schema.type === 'select' ? (
-                        <select
-                          value={String(rawVal)}
-                          onChange={(e) => handleInputChange(schema.id, e.target.value)}
-                          className="w-32 px-2.5 py-1.5 rounded bg-[#131722] border border-[#2a2e39] hover:border-[#363a45] text-xs text-white focus:outline-none focus:border-[#2962ff] cursor-pointer"
-                        >
-                          {schema.options?.map((opt) => (
-                            <option key={String(opt.value)} value={String(opt.value)}>
-                              {opt.label}
-                            </option>
-                          ))}
-                        </select>
+                        <div className="flex items-center gap-2">
+                          <select
+                            value={String(rawVal)}
+                            onChange={(e) => handleInputChange(schema.id, e.target.value)}
+                            className="w-52 px-2.5 py-1.5 rounded bg-[#131722] border border-[#2a2e39] hover:border-[#363a45] text-xs text-white focus:outline-none focus:border-[#2962ff] cursor-pointer"
+                          >
+                            {schema.options?.map((opt) => (
+                              <option key={String(opt.value)} value={String(opt.value)}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                          {hasInfo && (
+                            <div
+                              title={schema.description || schema.name}
+                              className="text-[#787b86] hover:text-[#d1d4dc] cursor-help"
+                            >
+                              <Info size={13} />
+                            </div>
+                          )}
+                        </div>
+                      ) : String(schema.default ?? '').includes('\n') || String(rawVal).includes('\n') ? (
+                        <div className="flex items-center gap-2">
+                          <textarea
+                            rows={3}
+                            value={String(rawVal)}
+                            onChange={(e) => handleInputChange(schema.id, e.target.value)}
+                            className="w-52 px-2.5 py-1.5 rounded bg-[#131722] border border-[#2a2e39] hover:border-[#363a45] text-xs font-mono text-white focus:outline-none focus:border-[#2962ff] resize-y"
+                          />
+                          {hasInfo && (
+                            <div
+                              title={schema.description || schema.name}
+                              className="text-[#787b86] hover:text-[#d1d4dc] cursor-help"
+                            >
+                              <Info size={13} />
+                            </div>
+                          )}
+                        </div>
                       ) : (
-                        <input
-                          type="text"
-                          value={String(rawVal)}
-                          onChange={(e) => handleInputChange(schema.id, e.target.value)}
-                          className="w-32 px-2.5 py-1.5 rounded bg-[#131722] border border-[#2a2e39] hover:border-[#363a45] text-xs text-white focus:outline-none focus:border-[#2962ff]"
-                        />
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="text"
+                            value={String(rawVal)}
+                            onChange={(e) => handleInputChange(schema.id, e.target.value)}
+                            className="w-52 px-2.5 py-1.5 rounded bg-[#131722] border border-[#2a2e39] hover:border-[#363a45] text-xs font-mono text-white focus:outline-none focus:border-[#2962ff]"
+                          />
+                          {hasInfo && (
+                            <div
+                              title={schema.description || schema.name}
+                              className="text-[#787b86] hover:text-[#d1d4dc] cursor-help"
+                            >
+                              <Info size={13} />
+                            </div>
+                          )}
+                        </div>
                       )}
                     </div>
                   );
@@ -747,6 +888,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                   };
                   const isPlotVisible = style.visible !== false;
                   const isHistogram = style.plotType === 'histogram';
+                  const isFootprintPlot = style.plotType === 'footprint';
 
                   return (
                     <div key={plotId} className="flex items-center justify-between py-0.5">
@@ -762,7 +904,11 @@ export const IndicatorSettingsModal: React.FC = () => {
                         <span className="text-xs font-semibold text-[#d1d4dc]">{label}</span>
                       </label>
 
-                      {isHistogram ? (
+                      {isFootprintPlot ? (
+                        <span className="px-2 py-0.5 rounded bg-[#131722] border border-[#2a2e39] text-[10px] font-medium text-[#787b86]">
+                          Canvas Overlay (see Inputs for Palette &amp; Opacity)
+                        </span>
+                      ) : isHistogram ? (
                         <div className="flex items-center gap-2.5">
                           <div className="flex items-center gap-1.5" title="Up color">
                             <span className="text-[10px] font-medium text-[#787b86]">Up</span>

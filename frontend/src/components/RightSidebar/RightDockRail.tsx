@@ -16,6 +16,7 @@ import { useSyncStore } from '../../store/syncStore';
 import type { RightSidebarTab } from '../../store/syncStore';
 import type { ProvidersStatusResponse } from '../../transport/client';
 import { getSharedProvidersStatus, subscribeProvidersStatus } from './providerStatusCache';
+import { HeatmapIcon } from '../TopToolbar/BarTypeIcons';
 
 interface DockItem {
   id: NonNullable<RightSidebarTab>;
@@ -144,9 +145,19 @@ export const RightDockRail: React.FC = () => {
     customColor: '#00b4d8',
   };
 
+  const heatmapDockItem: DockItem = {
+    id: 'heatmap',
+    label: 'L2 Depth Heatmap Settings',
+    icon: <HeatmapIcon size={18} strokeWidth={1.8} />,
+    badge: 'L2',
+    badgeColor: '#e91e63',
+    customColor: '#38bdf8',
+  };
+
   const renderItem = (item: DockItem) => {
     const isActive = activeTab === item.id;
     const isCustom = Boolean(item.customColor);
+    const isCyanAccent = item.id === 'heatmap';
 
     return (
       <div key={item.id} className="relative group flex items-center justify-center my-0.5">
@@ -154,9 +165,13 @@ export const RightDockRail: React.FC = () => {
           onClick={() => toggleTab(item.id)}
           className={`relative w-9 h-9 rounded-lg flex items-center justify-center transition-all cursor-pointer ${
             isActive
-              ? isCustom
+              ? isCyanAccent
+                ? 'bg-[#00b4d8]/20 text-[#38bdf8] shadow-sm'
+                : isCustom
                 ? 'bg-[#f5a623]/20 text-[#fbbf24] shadow-sm'
                 : 'bg-[#2962ff]/15 text-[#2962ff] shadow-sm'
+              : isCyanAccent
+              ? 'text-[#38bdf8] hover:text-[#7dd3fc] hover:bg-[#00b4d8]/15'
               : isCustom
               ? 'text-[#f5a623] hover:text-[#fbbf24] hover:bg-[#f5a623]/15'
               : 'text-[#787b86] hover:text-[#d1d4dc] hover:bg-[#2a2e39]/60'
@@ -167,7 +182,7 @@ export const RightDockRail: React.FC = () => {
           {isActive && (
             <span
               className={`absolute right-0 top-1/2 -translate-y-1/2 w-[3px] h-4.5 rounded-l-full ${
-                isCustom ? 'bg-[#f5a623]' : 'bg-[#2962ff]'
+                isCyanAccent ? 'bg-[#00b4d8]' : isCustom ? 'bg-[#f5a623]' : 'bg-[#2962ff]'
               }`}
             />
           )}
@@ -202,10 +217,11 @@ export const RightDockRail: React.FC = () => {
         {dockCenterItems.map(renderItem)}
       </div>
 
-      {/* Middle Group: Orderflow Settings (Visible only when an L2 provider exists) */}
+      {/* Middle Group: Orderflow & Heatmap Settings (Visible only when an L2 provider exists) */}
       {hasL2Provider && (
-        <div className="flex flex-col items-center w-full my-auto py-1">
+        <div className="flex flex-col items-center w-full my-auto py-1 space-y-0.5">
           {renderItem(orderflowDockItem)}
+          {renderItem(heatmapDockItem)}
         </div>
       )}
 

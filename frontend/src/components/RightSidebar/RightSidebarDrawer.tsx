@@ -31,6 +31,9 @@ const IssuesPanel = React.lazy(() =>
 const OrderflowPanel = React.lazy(() =>
   import('./panels/OrderflowPanel').then((m) => ({ default: m.OrderflowPanel }))
 );
+const HeatmapPanel = React.lazy(() =>
+  import('./panels/HeatmapPanel').then((m) => ({ default: m.HeatmapPanel }))
+);
 
 export const RightSidebarDrawer: React.FC = () => {
   const activeTab = useSyncStore((s) => s.activeRightSidebarTab);
@@ -114,6 +117,8 @@ export const RightSidebarDrawer: React.FC = () => {
         return <IssuesPanel />;
       case 'orderflow':
         return <OrderflowPanel />;
+      case 'heatmap':
+        return <HeatmapPanel />;
       default:
         return null;
     }

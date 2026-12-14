@@ -31,9 +31,14 @@ const (
 // DataBridgeProvider implements datafeed.DataProvider connecting to the
 // generic DataBridge Level 2 orderflow & candle server.
 type DataBridgeProvider struct {
-	httpClient *http.Client
-	baseURL    string
-	wsURL      string
+	httpClient  *http.Client
+	configMu    sync.RWMutex
+	baseURL     string
+	wsURL       string
+	accountID   string
+	apiKey      string
+	environment string
+	isPaused    bool
 
 	// Cached symbols catalog
 	symbolsMu     sync.RWMutex
@@ -76,18 +81,24 @@ func NewDataBridgeProvider() *DataBridgeProvider {
 		wsBase = os.Getenv("DATABRIDGE_WS_URL")
 	}
 	if wsBase == "" {
-		// Derive from httpBase
-		if strings.HasPrefix(httpBase, "https://") {
-			wsBase = "wss://" + strings.TrimPrefix(httpBase, "https://") + "/ws"
-		} else {
-			wsBase = "ws://" + strings.TrimPrefix(httpBase, "http://") + "/ws"
-		}
+		wsBase = deriveBridgeWSURL(httpBase)
+	}
+
+	apiKey := strings.TrimSpace(os.Getenv("BRIDGE_API_KEY"))
+	if apiKey == "" {
+		apiKey = strings.TrimSpace(os.Getenv("DATABRIDGE_API_KEY"))
+	}
+	env := strings.ToLower(strings.TrimSpace(os.Getenv("BRIDGE_ENV")))
+	if env != "delayed" {
+		env = "live"
 	}
 
 	p := &DataBridgeProvider{
 		httpClient:          datafeed.NewHTTPClient(15 * time.Second),
 		baseURL:             httpBase,
 		wsURL:               wsBase,
+		apiKey:              apiKey,
+		environment:         env,
 		activeSubs:          make(map[string]map[uint64]func(c datafeed.Candle)),
 		activeTickSubs:      make(map[string]map[uint64]func(t datafeed.TickData)),
 		activeDepthSubs:     make(map[string]map[uint64]func(d datafeed.OrderBookDepth)),
@@ -122,6 +133,125 @@ func (p *DataBridgeProvider) GetDataTier() datafeed.DataTier {
 	return datafeed.DataTierL2
 }
 
+func deriveBridgeWSURL(httpBase string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(httpBase), "/")
+	if strings.HasPrefix(trimmed, "https://") {
+		return "wss://" + strings.TrimPrefix(trimmed, "https://") + "/ws"
+	}
+	return "ws://" + strings.TrimPrefix(trimmed, "http://") + "/ws"
+}
+
+func (p *DataBridgeProvider) connectionConfig() (baseURL, wsURL, apiKey string, paused bool) {
+	p.configMu.RLock()
+	defer p.configMu.RUnlock()
+	return p.baseURL, p.wsURL, p.apiKey, p.isPaused
+}
+
+func applyBridgeAuth(req *http.Request, apiKey string) {
+	if token := strings.TrimSpace(apiKey); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+}
+
+// RawConfig returns current DataBridge connection configuration under lock.
+func (p *DataBridgeProvider) RawConfig() (accountID, apiKey, env, baseURL string, configured bool) {
+	p.configMu.RLock()
+	defer p.configMu.RUnlock()
+	return p.accountID, p.apiKey, p.environment, p.baseURL, p.apiKey != ""
+}
+
+// SetEnabled pauses or resumes DataBridge WebSocket/polling activity without permanently terminating supervisors.
+func (p *DataBridgeProvider) SetEnabled(enabled bool) {
+	p.configMu.Lock()
+	p.isPaused = !enabled
+	p.configMu.Unlock()
+
+	p.wsMu.Lock()
+	cancel := p.connCancel
+	conn := p.wsConn
+	if !enabled {
+		p.connCancel = nil
+		p.wsConn = nil
+	}
+	p.wsMu.Unlock()
+
+	if !enabled {
+		if cancel != nil {
+			cancel()
+		}
+		if conn != nil {
+			_ = conn.Close(websocket.StatusNormalClosure, "provider disabled")
+		}
+		return
+	}
+
+	select {
+	case p.reconnectCh <- struct{}{}:
+	default:
+	}
+	go p.loadCatalog(context.Background())
+}
+
+// SetConfig updates DataBridge credentials, environment ("live" or "delayed"), and optional HTTP endpoint URL.
+func (p *DataBridgeProvider) SetConfig(accountID, apiKey, environment, endpointURL string) error {
+	cleanEndpoint := strings.TrimRight(strings.TrimSpace(endpointURL), "/")
+	if cleanEndpoint != "" {
+		parsed, err := url.Parse(cleanEndpoint)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			return fmt.Errorf("invalid DataBridge endpoint URL: expected http:// or https:// URL")
+		}
+	}
+
+	cleanEnv := strings.ToLower(strings.TrimSpace(environment))
+	if cleanEnv == "" {
+		cleanEnv = "live"
+	}
+	if cleanEnv != "live" && cleanEnv != "delayed" {
+		return fmt.Errorf("invalid DataBridge environment: expected 'live' or 'delayed'")
+	}
+
+	p.configMu.Lock()
+	p.accountID = strings.TrimSpace(accountID)
+	p.apiKey = strings.TrimSpace(apiKey)
+	p.environment = cleanEnv
+	endpointChanged := false
+	if cleanEndpoint != "" && cleanEndpoint != p.baseURL {
+		p.baseURL = cleanEndpoint
+		p.wsURL = deriveBridgeWSURL(cleanEndpoint)
+		endpointChanged = true
+	}
+	p.isPaused = false
+	p.configMu.Unlock()
+
+	if endpointChanged {
+		p.symbolsMu.Lock()
+		p.cachedSymbols = nil
+		p.lastFetched = time.Time{}
+		p.symbolsMu.Unlock()
+	}
+
+	p.wsMu.Lock()
+	cancel := p.connCancel
+	conn := p.wsConn
+	p.connCancel = nil
+	p.wsConn = nil
+	p.wsMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if conn != nil {
+		_ = conn.Close(websocket.StatusNormalClosure, "reconfigured")
+	}
+
+	select {
+	case p.reconnectCh <- struct{}{}:
+	default:
+	}
+	go p.loadCatalog(context.Background())
+	return nil
+}
+
 // SupportedResolutions returns timeframes natively supported by DataBridge.
 func (p *DataBridgeProvider) SupportedResolutions() []string {
 	return []string{
@@ -144,6 +274,9 @@ func cleanBridgeSymbol(symbol string) string {
 // normalizeBridgeTimeframe standardizes resolution strings to bridge notation.
 func normalizeBridgeTimeframe(resolution string) string {
 	clean := strings.TrimSpace(resolution)
+	if normRange, isRange := datafeed.NormalizeRangeResolution(clean); isRange {
+		return normRange
+	}
 	upper := strings.ToUpper(clean)
 
 	if strings.HasSuffix(upper, "S") {
@@ -288,11 +421,13 @@ func (p *DataBridgeProvider) fetchHistoryFromBridge(
 		params.Set("to", toStr)
 	}
 
-	reqURL := fmt.Sprintf("%s/history?%s", p.baseURL, params.Encode())
+	baseURL, _, apiKey, _ := p.connectionConfig()
+	reqURL := fmt.Sprintf("%s/history?%s", baseURL, params.Encode())
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build DataBridge history request: %w", err)
 	}
+	applyBridgeAuth(req, apiKey)
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
@@ -353,6 +488,9 @@ func (p *DataBridgeProvider) GetHistory(
 	// 1. First attempt: exact requested symbol and timeframe
 	candles, err := p.fetchHistoryFromBridge(ctx, cleanSym, tf, from, to, count)
 	if err == nil && len(candles) > 0 {
+		if to <= 0 {
+			p.SyncCandle(cleanSym, tf, candles[len(candles)-1])
+		}
 		return candles, nil
 	}
 
@@ -364,6 +502,9 @@ func (p *DataBridgeProvider) GetHistory(
 	if aliasSym != "" && aliasSym != cleanSym {
 		cAlias, errAlias := p.fetchHistoryFromBridge(ctx, aliasSym, tf, from, to, count)
 		if errAlias == nil && len(cAlias) > 0 {
+			if to <= 0 {
+				p.SyncCandle(cleanSym, tf, cAlias[len(cAlias)-1])
+			}
 			return cAlias, nil
 		}
 	}
@@ -427,11 +568,17 @@ func (p *DataBridgeProvider) loadCatalog(ctx context.Context) ([]datafeed.Symbol
 	}
 	p.symbolsMu.RUnlock()
 
-	reqURL := fmt.Sprintf("%s/symbols?limit=5000", p.baseURL)
+	baseURL, _, apiKey, paused := p.connectionConfig()
+	if paused {
+		return nil, fmt.Errorf("DataBridge provider is disabled")
+	}
+
+	reqURL := fmt.Sprintf("%s/symbols?limit=5000", baseURL)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return nil, err
 	}
+	applyBridgeAuth(req, apiKey)
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
@@ -536,29 +683,49 @@ func (p *DataBridgeProvider) wsSupervisor() {
 		}
 		p.wsMu.Unlock()
 
+		_, wsURL, apiKey, paused := p.connectionConfig()
+		if paused {
+			select {
+			case <-p.stopCh:
+				return
+			case <-p.reconnectCh:
+			case <-time.After(1 * time.Second):
+			}
+			continue
+		}
+
 		connCtx, cancel := context.WithCancel(context.Background())
 		p.wsMu.Lock()
 		p.connCtx = connCtx
 		p.connCancel = cancel
 		p.wsMu.Unlock()
 
-		conn, _, err := websocket.Dial(connCtx, p.wsURL, nil)
+		var dialOpts *websocket.DialOptions
+		if apiKey != "" {
+			dialOpts = &websocket.DialOptions{
+				HTTPHeader: http.Header{"Authorization": []string{"Bearer " + apiKey}},
+			}
+		}
+
+		conn, _, err := websocket.Dial(connCtx, wsURL, dialOpts)
 		if err != nil {
-			log.Printf("[DataBridge WS] Dial error (%s): %v. Retrying in %v...", p.wsURL, err, backoff)
+			log.Printf("[DataBridge WS] Dial error (%s): %v. Retrying in %v...", wsURL, err, backoff)
 			cancel()
 			select {
 			case <-p.stopCh:
 				return
+			case <-p.reconnectCh:
+				backoff = 1 * time.Second
 			case <-time.After(backoff):
-			}
-			if backoff < 10*time.Second {
-				backoff *= 2
+				if backoff < 10*time.Second {
+					backoff *= 2
+				}
 			}
 			continue
 		}
 
 		backoff = 1 * time.Second
-		log.Printf("[DataBridge WS] Connected to %s", p.wsURL)
+		log.Printf("[DataBridge WS] Connected to %s", wsURL)
 
 		p.wsMu.Lock()
 		p.wsConn = conn
@@ -571,6 +738,12 @@ func (p *DataBridgeProvider) wsSupervisor() {
 					"symbol":    parts[0],
 					"timeframe": parts[1],
 				})
+				if datafeed.IsRangeResolution(parts[1]) {
+					cmds = append(cmds, map[string]interface{}{
+						"action": "subscribe_ticks",
+						"symbol": parts[0],
+					})
+				}
 			}
 		}
 		for sym := range p.activeTickSubs {
@@ -711,6 +884,9 @@ func (p *DataBridgeProvider) wsReadLoop(ctx context.Context, conn *websocket.Con
 
 			p.symbolsMu.RLock()
 			revSym := p.aliasToSymbol[cleanSymUpper]
+			if revSym == "" {
+				revSym = p.symbolAlias[cleanSymUpper]
+			}
 			p.symbolsMu.RUnlock()
 
 			exactKey := fmt.Sprintf("%s::%s", cleanSym, normalizeBridgeTimeframe(msg.Timeframe))
@@ -798,20 +974,43 @@ func (p *DataBridgeProvider) wsReadLoop(ctx context.Context, conn *websocket.Con
 			}
 			p.lastTickTime[cleanSym] = time.Now()
 
+			p.symbolsMu.RLock()
+			revSym := p.aliasToSymbol[cleanSymUpper]
+			if revSym == "" {
+				revSym = p.symbolAlias[cleanSymUpper]
+			}
+			p.symbolsMu.RUnlock()
+
 			var tickCbs []func(t datafeed.TickData)
 			if subs, ok := p.activeTickSubs[cleanSym]; ok {
 				for _, cb := range subs {
 					tickCbs = append(tickCbs, cb)
 				}
 			}
+			if revSym != "" {
+				if subs, ok := p.activeTickSubs[revSym]; ok {
+					for _, cb := range subs {
+						tickCbs = append(tickCbs, cb)
+					}
+				}
+			}
 
 			var aggTargets []aggTarget
 			symPrefix := cleanSym + "::"
+			revPrefix := ""
+			if revSym != "" {
+				revPrefix = revSym + "::"
+			}
 			for key, agg := range p.aggregators {
-				if !strings.HasPrefix(key, symPrefix) {
+				var tf string
+				switch {
+				case strings.HasPrefix(key, symPrefix):
+					tf = strings.TrimPrefix(key, symPrefix)
+				case revPrefix != "" && strings.HasPrefix(key, revPrefix):
+					tf = strings.TrimPrefix(key, revPrefix)
+				default:
 					continue
 				}
-				tf := strings.TrimPrefix(key, symPrefix)
 				var cbs []func(c datafeed.Candle)
 				if subs, ok := p.activeSubs[key]; ok && len(subs) > 0 {
 					cbs = make([]func(c datafeed.Candle), 0, len(subs))
@@ -934,11 +1133,12 @@ func (p *DataBridgeProvider) Subscribe(
 	cleanSym := cleanBridgeSymbol(symbol)
 	tf := normalizeBridgeTimeframe(resolution)
 	key := fmt.Sprintf("%s::%s", cleanSym, tf)
+	isRange := datafeed.IsRangeResolution(tf)
 
 	var (
 		conn    *websocket.Conn
 		connCtx context.Context
-		subCmd  map[string]interface{}
+		cmds    []map[string]interface{}
 	)
 
 	p.wsMu.Lock()
@@ -950,21 +1150,37 @@ func (p *DataBridgeProvider) Subscribe(
 		listeners = make(map[uint64]func(c datafeed.Candle))
 		p.activeSubs[key] = listeners
 
+		if isRange {
+			if _, hasAgg := p.aggregators[key]; !hasAgg {
+				ts := p.getSymbolTickSize(cleanSym)
+				if ts <= 0 {
+					ts = 0.25
+				}
+				p.aggregators[key] = datafeed.NewDeltaAggregator(tf, ts)
+			}
+		}
+
 		if p.wsConn != nil && p.connCtx != nil {
 			conn = p.wsConn
 			connCtx = p.connCtx
-			subCmd = map[string]interface{}{
+			cmds = append(cmds, map[string]interface{}{
 				"action":    "subscribe",
 				"symbol":    cleanSym,
 				"timeframe": tf,
+			})
+			if isRange {
+				cmds = append(cmds, map[string]interface{}{
+					"action": "subscribe_ticks",
+					"symbol": cleanSym,
+				})
 			}
 		}
 	}
 	listeners[subID] = onCandle
 	p.wsMu.Unlock()
 
-	if subCmd != nil {
-		_ = p.writeWSJSON(conn, connCtx, subCmd)
+	for _, cmd := range cmds {
+		_ = p.writeWSJSON(conn, connCtx, cmd)
 	}
 	return nil
 }
@@ -974,9 +1190,16 @@ func (p *DataBridgeProvider) Unsubscribe(symbol, resolution string) error {
 	cleanSym := cleanBridgeSymbol(symbol)
 	tf := normalizeBridgeTimeframe(resolution)
 	key := fmt.Sprintf("%s::%s", cleanSym, tf)
+	isRange := datafeed.IsRangeResolution(tf)
 
 	p.wsMu.Lock()
 	delete(p.activeSubs, key)
+	if isRange {
+		if fpSubs := p.activeFootprintSubs[key]; len(fpSubs) == 0 {
+			delete(p.aggregators, key)
+		}
+	}
+	needUnsubTicks := isRange && !p.hasRemainingTickOrFootprintLocked(cleanSym)
 	conn := p.wsConn
 	connCtx := p.connCtx
 	p.wsMu.Unlock()
@@ -988,6 +1211,12 @@ func (p *DataBridgeProvider) Unsubscribe(symbol, resolution string) error {
 			"timeframe": tf,
 		}
 		_ = p.writeWSJSON(conn, connCtx, unsubCmd)
+		if needUnsubTicks {
+			_ = p.writeWSJSON(conn, connCtx, map[string]interface{}{
+				"action": "unsubscribe_ticks",
+				"symbol": cleanSym,
+			})
+		}
 	}
 
 	return nil
@@ -1086,6 +1315,77 @@ func (p *DataBridgeProvider) SubscribeDepth(ctx context.Context, symbol string, 
 	return nil
 }
 
+type bridgeDepthResponse struct {
+	Symbol string      `json:"symbol"`
+	Time   interface{} `json:"time"`
+	Bids   [][]float64 `json:"bids"`
+	Asks   [][]float64 `json:"asks"`
+	Error  string      `json:"error,omitempty"`
+}
+
+// GetDepth fetches a synchronous Level 2 order book snapshot from the bridge /depth endpoint.
+func (p *DataBridgeProvider) GetDepth(ctx context.Context, symbol string, levels int) (datafeed.OrderBookDepth, error) {
+	cleanSym := cleanBridgeSymbol(symbol)
+	if levels <= 0 {
+		levels = 20
+	}
+	if levels > 100 {
+		levels = 100
+	}
+
+	reqURL := fmt.Sprintf("%s/depth?symbol=%s&levels=%d",
+		p.baseURL,
+		url.QueryEscape(cleanSym),
+		levels,
+	)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return datafeed.OrderBookDepth{}, err
+	}
+
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return datafeed.OrderBookDepth{}, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return datafeed.OrderBookDepth{}, fmt.Errorf("DataBridge depth API returned status %d", resp.StatusCode)
+	}
+
+	var data bridgeDepthResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxBridgeHTTPResponseBytes)).Decode(&data); err != nil {
+		return datafeed.OrderBookDepth{}, err
+	}
+	if data.Error != "" {
+		return datafeed.OrderBookDepth{}, fmt.Errorf("DataBridge depth error: %s", data.Error)
+	}
+
+	bids := make([]datafeed.OrderBookLevel, 0, len(data.Bids))
+	for _, b := range data.Bids {
+		if len(b) >= 2 && b[0] > 0 && b[1] > 0 {
+			bids = append(bids, datafeed.OrderBookLevel{Price: b[0], Size: b[1]})
+		}
+	}
+	asks := make([]datafeed.OrderBookLevel, 0, len(data.Asks))
+	for _, a := range data.Asks {
+		if len(a) >= 2 && a[0] > 0 && a[1] > 0 {
+			asks = append(asks, datafeed.OrderBookLevel{Price: a[0], Size: a[1]})
+		}
+	}
+
+	t := time.Now().Unix()
+	if data.Time != nil {
+		t = parseTimeSec(data.Time)
+	}
+	return datafeed.OrderBookDepth{
+		Symbol: cleanSym,
+		Time:   t,
+		Bids:   bids,
+		Asks:   asks,
+	}, nil
+}
+
 // UnsubscribeDepth unsubscribes from Level 2 order book market depth.
 func (p *DataBridgeProvider) UnsubscribeDepth(symbol string) error {
 	cleanSym := cleanBridgeSymbol(symbol)
@@ -1134,12 +1434,21 @@ func (p *DataBridgeProvider) SubscribeFootprint(ctx context.Context, symbol, res
 			agg := datafeed.NewDeltaAggregator(tf, ts)
 			p.aggregators[key] = agg
 
-			// Pre-seed active bar levels from DataBridge history so live aggregator has full levels
+			// Pre-seed active bar levels and authoritative Open from DataBridge history
 			go func(a *datafeed.DeltaAggregator, sym, res string) {
-				hist, err := p.GetFootprintHistory(context.Background(), sym, res, 0, 0, 2)
-				if err == nil && len(hist) > 0 {
+				seedCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+
+				seededOpen := false
+				if hist, err := p.GetFootprintHistory(seedCtx, sym, res, 0, 0, 2); err == nil && len(hist) > 0 {
 					lastBar := hist[len(hist)-1]
 					a.SeedLevels(lastBar)
+					seededOpen = lastBar.Candle.Open > 0
+				}
+				if !seededOpen {
+					if bars, err := p.GetHistory(seedCtx, sym, res, 0, 0, 2); err == nil && len(bars) > 0 {
+						a.SyncCandle(bars[len(bars)-1])
+					}
 				}
 			}(agg, cleanSym, tf)
 		}
@@ -1169,6 +1478,42 @@ func (p *DataBridgeProvider) SubscribeFootprint(ctx context.Context, symbol, res
 	return nil
 }
 
+// SyncCandle pushes an authoritative L1 candle into any active DeltaAggregator for (symbol, resolution) or its alias.
+func (p *DataBridgeProvider) SyncCandle(symbol, resolution string, candle datafeed.Candle) {
+	if candle.Time <= 0 || candle.Open <= 0 {
+		return
+	}
+	cleanSym := cleanBridgeSymbol(symbol)
+	cleanSymUpper := strings.ToUpper(cleanSym)
+	tf := normalizeBridgeTimeframe(resolution)
+
+	p.symbolsMu.RLock()
+	revSym := p.aliasToSymbol[cleanSymUpper]
+	if revSym == "" {
+		revSym = p.symbolAlias[cleanSymUpper]
+	}
+	p.symbolsMu.RUnlock()
+
+	exactKey := fmt.Sprintf("%s::%s", cleanSym, tf)
+	revKey := ""
+	if revSym != "" {
+		revKey = fmt.Sprintf("%s::%s", revSym, tf)
+	}
+
+	p.wsMu.Lock()
+	var syncAggs []*datafeed.DeltaAggregator
+	for key, agg := range p.aggregators {
+		if key == exactKey || (revKey != "" && key == revKey) {
+			syncAggs = append(syncAggs, agg)
+		}
+	}
+	p.wsMu.Unlock()
+
+	for _, agg := range syncAggs {
+		agg.SyncCandle(candle)
+	}
+}
+
 func (p *DataBridgeProvider) hasRemainingTickOrFootprintLocked(cleanSym string) bool {
 	if subs, ok := p.activeTickSubs[cleanSym]; ok && len(subs) > 0 {
 		return true
@@ -1177,6 +1522,14 @@ func (p *DataBridgeProvider) hasRemainingTickOrFootprintLocked(cleanSym string) 
 	for k, subs := range p.activeFootprintSubs {
 		if strings.HasPrefix(k, prefix) && len(subs) > 0 {
 			return true
+		}
+	}
+	for k, subs := range p.activeSubs {
+		if strings.HasPrefix(k, prefix) && len(subs) > 0 {
+			tf := strings.TrimPrefix(k, prefix)
+			if datafeed.IsRangeResolution(tf) {
+				return true
+			}
 		}
 	}
 	return false
@@ -1244,9 +1597,10 @@ func (p *DataBridgeProvider) GetFootprintHistory(
 		count = 200
 	}
 
+	baseURL, _, apiKey, _ := p.connectionConfig()
 	effectiveFrom, effectiveTo, hasWindow := computeBridgeTimeWindow(tf, from, to, count)
 	reqURL := fmt.Sprintf("%s/footprint?symbol=%s&timeframe=%s&bars=%d",
-		p.baseURL,
+		baseURL,
 		url.QueryEscape(cleanSym),
 		url.QueryEscape(tf),
 		count,
@@ -1263,6 +1617,7 @@ func (p *DataBridgeProvider) GetFootprintHistory(
 	if err != nil {
 		return nil, err
 	}
+	applyBridgeAuth(req, apiKey)
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
@@ -1432,6 +1787,11 @@ func (p *DataBridgeProvider) liveSupervisor() {
 			p.wsMu.Unlock()
 			return
 		}
+		_, _, _, paused := p.connectionConfig()
+		if paused {
+			p.wsMu.Unlock()
+			continue
+		}
 
 		type subTarget struct {
 			key      string
@@ -1544,11 +1904,23 @@ func (p *DataBridgeProvider) liveSupervisor() {
 
 				latest := bars[len(bars)-1]
 
+				p.symbolsMu.RLock()
+				symUpper := strings.ToUpper(t.sym)
+				revSym := p.aliasToSymbol[symUpper]
+				if revSym == "" {
+					revSym = p.symbolAlias[symUpper]
+				}
+				p.symbolsMu.RUnlock()
+
 				p.wsMu.Lock()
 				targetKey := fmt.Sprintf("%s::%s", t.sym, t.tf)
+				revKey := ""
+				if revSym != "" {
+					revKey = fmt.Sprintf("%s::%s", revSym, t.tf)
+				}
 				var syncAggs []*datafeed.DeltaAggregator
 				for key, agg := range p.aggregators {
-					if key == targetKey {
+					if key == targetKey || (revKey != "" && key == revKey) {
 						syncAggs = append(syncAggs, agg)
 					}
 				}

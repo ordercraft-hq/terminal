@@ -283,3 +283,62 @@ func TestDataBridgeUnsubscribeFootprintSendsUnsubscribeTicks(t *testing.T) {
 	}
 }
 
+func TestDataBridgeAggregatorSyncsOpenAcrossTimeframeSwitch(t *testing.T) {
+	agg := datafeed.NewDeltaAggregator("5m", 0.25)
+
+	// Simulate an unseeded live tick arriving immediately after switching timeframe mid-bar
+	barTime := int64(1700000100)
+	firstBar, _ := agg.UpdateTick(datafeed.TickData{
+		Time:   barTime + 35,
+		Price:  26695.50,
+		Volume: 2,
+		Side:   datafeed.TickSideSell,
+	})
+	if firstBar.Open != 26695.50 {
+		t.Fatalf("expected first unseeded tick open 26695.50, got %v", firstBar.Open)
+	}
+
+	// Late SeedLevels or authoritative SyncCandle should repair the bar's Open to 26700.00
+	agg.SeedLevels(datafeed.FootprintBar{
+		Time: barTime,
+		Candle: datafeed.Candle{
+			Time:   barTime,
+			Open:   26700.00,
+			High:   26702.00,
+			Low:    26694.00,
+			Close:  26696.00,
+			Volume: 25,
+		},
+	})
+	nextBar, _ := agg.UpdateTick(datafeed.TickData{
+		Time:   barTime + 36,
+		Price:  26697.00,
+		Volume: 1,
+		Side:   datafeed.TickSideBuy,
+	})
+	if nextBar.Open != 26700.00 {
+		t.Fatalf("expected authoritative open 26700.00 preserved after tick, got %v", nextBar.Open)
+	}
+
+	// Verify DataBridgeProvider.SyncCandle pushes Open across alias + normalized resolution keys
+	p := &DataBridgeProvider{
+		aggregators: map[string]*datafeed.DeltaAggregator{
+			"ENQ::5m": agg,
+		},
+		aliasToSymbol: map[string]string{"@NQ": "ENQ"},
+		symbolAlias:   map[string]string{"ENQ": "@NQ"},
+	}
+	p.SyncCandle("DATABRIDGE:@NQ", "5", datafeed.Candle{
+		Time:   barTime,
+		Open:   26701.25,
+		High:   26705.00,
+		Low:    26694.00,
+		Close:  26698.00,
+		Volume: 30,
+	})
+	syncedFp := agg.GetFootprintBar("5m")
+	if syncedFp.Candle.Open != 26701.25 {
+		t.Fatalf("expected SyncCandle via alias & normalized tf to set open 26701.25, got %v", syncedFp.Candle.Open)
+	}
+}
+

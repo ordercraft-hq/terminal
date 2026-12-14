@@ -15,13 +15,17 @@ import {
   Code,
 } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
-import { useSyncStore, getTimeframeSeconds } from '../../store/syncStore';
+import { useSyncStore } from '../../store/syncStore';
 import { transport } from '../../transport/client';
 import { LayoutSelectorPopover } from './LayoutSelectorPopover';
-import { isTimeframeSupported } from '../../utils/timeframeSupport';
+import {
+  isTimeframeSupported,
+  getTimeframeSortOrder,
+  isRangeTimeframe,
+} from '../../utils/timeframeSupport';
 import { isChartTypeSupported } from '../../utils/chartTypeSupport';
 import { captureChartSnapshot } from '../../utils/snapshot';
-import { BarTypeIcon, BAR_TYPE_CATEGORIES } from './BarTypeIcons';
+import { BarTypeIcon, HeatmapIcon, BAR_TYPE_CATEGORIES } from './BarTypeIcons';
 import { WorkspaceLayoutMenu } from './WorkspaceLayoutMenu';
 
 interface TimeframeCategory {
@@ -74,6 +78,16 @@ const ALL_TIMEFRAME_CATEGORIES: TimeframeCategory[] = [
       { value: '1M', label: '1 month' },
     ],
   },
+  {
+    category: 'RANGE (L2 TICKS)',
+    items: [
+      { value: '10R', label: '10 Range' },
+      { value: '20R', label: '20 Range' },
+      { value: '40R', label: '40 Range' },
+      { value: '50R', label: '50 Range' },
+      { value: '100R', label: '100 Range' },
+    ],
+  },
 ];
 
 export const TopToolbar: React.FC = () => {
@@ -82,6 +96,7 @@ export const TopToolbar: React.FC = () => {
     timeframe,
     setTimeframe,
     setChartType,
+    toggleHeatmapMode,
     openCommandPalette,
     layoutName,
     layoutType,
@@ -100,6 +115,7 @@ export const TopToolbar: React.FC = () => {
       timeframe: s.timeframe,
       setTimeframe: s.setTimeframe,
       setChartType: s.setChartType,
+      toggleHeatmapMode: s.toggleHeatmapMode,
       openCommandPalette: s.openCommandPalette,
       layoutName: s.layoutName,
       layoutType: s.layoutType,
@@ -140,6 +156,9 @@ export const TopToolbar: React.FC = () => {
   const currentSymbol = useSyncStore((s) => (s.activePaneId && s.panes[s.activePaneId]?.symbol) || s.symbol);
   const currentTimeframe = useSyncStore((s) => (s.activePaneId && s.panes[s.activePaneId]?.timeframe) || s.timeframe);
   const currentChartType = useSyncStore((s) => (s.activePaneId && s.panes[s.activePaneId]?.chartType) || s.chartType);
+  const activePaneId = useSyncStore((s) => s.activePaneId || 'pane-1');
+  const isHeatmapActive = currentChartType === 'heatmap';
+  const heatmapSupport = isChartTypeSupported(currentSymbol, 'heatmap');
   const openIndicatorsModal = useSyncStore((s) => s.openIndicatorsModal);
   const isBottomDrawerOpen = useSyncStore((s) => s.isBottomDrawerOpen);
   const toggleBottomDrawer = useSyncStore((s) => s.toggleBottomDrawer);
@@ -314,7 +333,7 @@ export const TopToolbar: React.FC = () => {
   if (!displayedTimeframes.includes(timeframe)) {
     displayedTimeframes.push(timeframe);
   }
-  displayedTimeframes.sort((a, b) => getTimeframeSeconds(a) - getTimeframeSeconds(b));
+  displayedTimeframes.sort((a, b) => getTimeframeSortOrder(a) - getTimeframeSortOrder(b));
 
   return (
     <div className="relative z-[60] h-10 w-full bg-[#131722] border-b border-[#2a2e39] flex items-center justify-between px-2 text-xs text-[#d1d4dc] select-none">
@@ -345,12 +364,22 @@ export const TopToolbar: React.FC = () => {
 
         <div className="h-4 w-[1px] bg-[#2a2e39] mx-1" />
 
-        {/* Timeframe Selector Pills */}
-        <div className="flex items-center space-x-0.5">
+        {/* Timeframe Selector Pills (Disabled in L2 Heatmap mode) */}
+        <div
+          className={`flex items-center space-x-0.5 ${isHeatmapActive ? 'opacity-40' : ''}`}
+          title={
+            isHeatmapActive
+              ? 'Candle timeframes disabled in L2 Heatmap mode — adjust History & Step in the Heatmap panel'
+              : undefined
+          }
+        >
           {displayedTimeframes.map((tf) => {
-            const support = isTimeframeSupported(symbol, tf);
-            const isSupported = support.supported;
-            const isActive = timeframe === tf;
+            const support = isTimeframeSupported(currentSymbol, tf);
+            const isSupported = support.supported && !isHeatmapActive;
+            const isActive = !isHeatmapActive && currentTimeframe === tf;
+            const disabledReason = isHeatmapActive
+              ? 'Disabled in Heatmap mode (continuous L2 tick stream)'
+              : support.reason;
 
             if (!isSupported) {
               return (
@@ -362,7 +391,7 @@ export const TopToolbar: React.FC = () => {
 
                   {/* Tooltip on hover - positioned below the toolbar so it is always fully visible */}
                   <div className="absolute top-full left-1/2 -translate-x-1/2 mt-1.5 hidden group-hover:flex items-center px-2 py-1 rounded bg-[#1e222d] text-[#d1d4dc] text-[10px] font-normal border border-[#2a2e39] shadow-xl whitespace-nowrap z-50 pointer-events-none">
-                    {support.reason}
+                    {disabledReason}
                   </div>
                 </div>
               );
@@ -386,19 +415,28 @@ export const TopToolbar: React.FC = () => {
           {/* Timeframe Dropdown Button */}
           <button
             ref={tfBtnRef}
-            onClick={handleToggleDropdown}
-            className={`p-1.5 rounded transition-colors cursor-pointer ${
-              isTfDropdownOpen
-                ? 'bg-[#2962ff] text-white'
-                : 'text-[#787b86] hover:text-[#d1d4dc] hover:bg-[#1e222d]'
+            disabled={isHeatmapActive}
+            onClick={() => {
+              if (!isHeatmapActive) handleToggleDropdown();
+            }}
+            className={`p-1.5 rounded transition-colors ${
+              isHeatmapActive
+                ? 'opacity-40 cursor-not-allowed text-[#787b86]'
+                : isTfDropdownOpen
+                ? 'bg-[#2962ff] text-white cursor-pointer'
+                : 'text-[#787b86] hover:text-[#d1d4dc] hover:bg-[#1e222d] cursor-pointer'
             }`}
-            title="More Timeframes & Pin Options"
+            title={
+              isHeatmapActive
+                ? 'Candle timeframes disabled in L2 Heatmap mode'
+                : 'More Timeframes & Pin Options'
+            }
           >
             <ChevronDown size={13} />
           </button>
 
           {/* Timeframe Dropdown Menu with fixed viewport positioning rendered via portal */}
-          {isTfDropdownOpen && dropdownPos && createPortal(
+          {!isHeatmapActive && isTfDropdownOpen && dropdownPos && createPortal(
             <>
               <div
                 className="fixed inset-0 z-[9998]"
@@ -425,6 +463,8 @@ export const TopToolbar: React.FC = () => {
                         const isPinned = pinnedTimeframes.includes(item.value);
                         const isActive = timeframe === item.value;
 
+                        const isRange = isRangeTimeframe(item.value);
+
                         if (!isSupported) {
                           return (
                             <div
@@ -432,8 +472,13 @@ export const TopToolbar: React.FC = () => {
                               className="relative group flex items-center justify-between px-3 py-1.5 opacity-40 hover:opacity-75 transition-opacity cursor-not-allowed select-none bg-[#131722]/30"
                             >
                               <div className="flex-1 flex items-center space-x-1.5 text-left text-[#787b86]">
-                                <span className="w-8 font-mono line-through text-[#787b86]/70">{item.value}</span>
+                                <span className="min-w-[2.5rem] font-mono line-through text-[#787b86]/70">{item.value}</span>
                                 <span className="text-[11px] text-[#787b86]">{item.label}</span>
+                                {isRange && (
+                                  <span className="ml-1 text-[9px] font-bold px-1 py-0.2 rounded bg-[#7b2cbf]/30 text-[#c77dff] border border-[#7b2cbf]/50">
+                                    L2
+                                  </span>
+                                )}
                               </div>
 
                               {/* Tooltip on hover */}
@@ -473,7 +518,7 @@ export const TopToolbar: React.FC = () => {
                               }}
                               className="flex-1 flex items-center space-x-2 text-left"
                             >
-                              <span className="w-8 font-mono">{item.value}</span>
+                              <span className="min-w-[2.5rem] font-mono">{item.value}</span>
                               <span className="text-[#787b86] text-[11px] group-hover:text-[#d1d4dc]">
                                 {item.label}
                               </span>
@@ -507,27 +552,38 @@ export const TopToolbar: React.FC = () => {
 
         <div className="h-4 w-[1px] bg-[#2a2e39] mx-1" />
 
-        {/* Bar Types Selector & Dropdown */}
-        <div className="flex items-center space-x-0.5 bg-[#181b27] p-0.5 rounded border border-[#2a2e39]">
+        {/* Bar Types Selector & Dropdown (Locked when L2 Heatmap is active on pane) */}
+        <div
+          className={`flex items-center space-x-0.5 bg-[#181b27] p-0.5 rounded border border-[#2a2e39] ${
+            isHeatmapActive ? 'opacity-45' : ''
+          }`}
+        >
           {/* Pinned Favorite Bar Types */}
           {pinnedChartTypes.map((type) => {
             const isActive = currentChartType === type;
-            const support = isChartTypeSupported(symbol, type);
+            const support = isChartTypeSupported(currentSymbol, type);
+            const canClick = support.supported && (!isHeatmapActive || type === 'heatmap');
             return (
               <button
                 key={type}
-                disabled={!support.supported}
+                disabled={!canClick}
                 onClick={() => {
-                  if (support.supported) setChartType(type);
+                  if (canClick) setChartType(type);
                 }}
                 className={`p-1 rounded transition-colors ${
-                  !support.supported
+                  !canClick
                     ? 'opacity-30 cursor-not-allowed select-none text-[#787b86]'
                     : isActive
                     ? 'bg-[#2a2e39] text-white shadow-sm font-semibold cursor-pointer'
                     : 'text-[#787b86] hover:text-[#d1d4dc] hover:bg-[#1e222d] cursor-pointer'
                 }`}
-                title={support.supported ? type.replace('_', ' ') : support.reason}
+                title={
+                  isHeatmapActive && type !== 'heatmap'
+                    ? 'Disabled while L2 Heatmap is active — toggle Heatmap button to exit'
+                    : support.supported
+                    ? type.replace('_', ' ')
+                    : support.reason
+                }
               >
                 <BarTypeIcon type={type} size={15} strokeWidth={isActive ? 2 : 1.6} />
               </button>
@@ -535,7 +591,7 @@ export const TopToolbar: React.FC = () => {
           })}
 
           {/* Active bar type if not in pinned list */}
-          {!pinnedChartTypes.includes(currentChartType) && (
+          {!pinnedChartTypes.includes(currentChartType) && !isHeatmapActive && (
             <button
               onClick={() => setChartType(currentChartType)}
               className="p-1 rounded bg-[#2a2e39] text-white shadow-sm font-semibold cursor-pointer"
@@ -548,19 +604,28 @@ export const TopToolbar: React.FC = () => {
           {/* Dropdown Chevron Trigger */}
           <button
             ref={barTypeBtnRef}
-            onClick={handleToggleBarTypeDropdown}
-            className={`p-1 rounded transition-colors cursor-pointer ${
-              isBarTypeDropdownOpen
-                ? 'bg-[#2962ff] text-white'
-                : 'text-[#787b86] hover:text-[#d1d4dc] hover:bg-[#1e222d]'
+            disabled={isHeatmapActive}
+            onClick={(e) => {
+              if (!isHeatmapActive) handleToggleBarTypeDropdown(e);
+            }}
+            className={`p-1 rounded transition-colors ${
+              isHeatmapActive
+                ? 'opacity-35 cursor-not-allowed text-[#787b86]'
+                : isBarTypeDropdownOpen
+                ? 'bg-[#2962ff] text-white cursor-pointer'
+                : 'text-[#787b86] hover:text-[#d1d4dc] hover:bg-[#1e222d] cursor-pointer'
             }`}
-            title="More Bar Types & Favorites"
+            title={
+              isHeatmapActive
+                ? 'Bar types locked in L2 Heatmap mode — toggle Heatmap button to restore'
+                : 'More Bar Types & Favorites'
+            }
           >
             <ChevronDown size={12} />
           </button>
 
           {/* Bar Types Dropdown Menu with fixed viewport positioning rendered via portal */}
-          {isBarTypeDropdownOpen && barTypeDropdownPos && createPortal(
+          {!isHeatmapActive && isBarTypeDropdownOpen && barTypeDropdownPos && createPortal(
             <>
               <div
                 className="fixed inset-0 z-[9998]"
@@ -641,13 +706,62 @@ export const TopToolbar: React.FC = () => {
 
         <div className="h-4 w-[1px] bg-[#2a2e39] mx-1" />
 
-        {/* Indicators Button */}
+        {/* Dedicated L2 Heatmap Toggle Button for Active Pane */}
         <button
-          onClick={openIndicatorsModal}
-          className="flex items-center space-x-1.5 px-2.5 py-1 rounded hover:bg-[#1e222d] text-[#d1d4dc] transition-colors cursor-pointer"
-          title="Indicators & Strategies"
+          disabled={!heatmapSupport.supported}
+          onClick={() => {
+            if (heatmapSupport.supported) {
+              setIsTfDropdownOpen(false);
+              setIsBarTypeDropdownOpen(false);
+              toggleHeatmapMode(activePaneId);
+            }
+          }}
+          className={`flex items-center space-x-1.5 px-2.5 py-1 rounded border transition-all ${
+            !heatmapSupport.supported
+              ? 'opacity-40 bg-[#181b27] border-[#2a2e39] text-[#787b86] cursor-not-allowed select-none'
+              : isHeatmapActive
+              ? 'bg-[#00b4d8]/20 border-[#00b4d8] text-[#38bdf8] font-semibold shadow-[0_0_10px_rgba(0,180,216,0.22)] cursor-pointer'
+              : 'bg-[#181b27] border-[#2a2e39] text-[#d1d4dc] hover:bg-[#1e222d] hover:border-[#363a45] cursor-pointer'
+          }`}
+          title={
+            !heatmapSupport.supported
+              ? heatmapSupport.reason
+              : isHeatmapActive
+              ? 'Exit L2 Heatmap mode and restore previous chart type'
+              : 'Switch active chart pane to L2 Depth Heatmap'
+          }
         >
-          <Sparkles size={13} className="text-[#089981]" />
+          <HeatmapIcon
+            size={14}
+            strokeWidth={isHeatmapActive ? 2.1 : 1.7}
+            className={isHeatmapActive ? 'text-[#38bdf8]' : 'text-[#e91e63]'}
+          />
+          <span>Heatmap</span>
+          {!heatmapSupport.supported && (
+            <span className="text-[9px] font-bold px-1 py-0.2 rounded bg-[#7b2cbf]/30 text-[#c77dff] border border-[#7b2cbf]/50 leading-none">
+              L2
+            </span>
+          )}
+        </button>
+
+        {/* Indicators Button (Disabled when active pane is in Heatmap mode) */}
+        <button
+          disabled={isHeatmapActive}
+          onClick={() => {
+            if (!isHeatmapActive) openIndicatorsModal();
+          }}
+          className={`flex items-center space-x-1.5 px-2.5 py-1 rounded transition-colors ${
+            isHeatmapActive
+              ? 'opacity-35 text-[#787b86] cursor-not-allowed select-none'
+              : 'hover:bg-[#1e222d] text-[#d1d4dc] cursor-pointer'
+          }`}
+          title={
+            isHeatmapActive
+              ? 'Candle indicators disabled in L2 Heatmap mode — use the Heatmap sidebar panel'
+              : 'Indicators & Strategies'
+          }
+        >
+          <Sparkles size={13} className={isHeatmapActive ? 'text-[#787b86]' : 'text-[#089981]'} />
           <span>Indicators</span>
         </button>
 

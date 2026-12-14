@@ -26,7 +26,9 @@ import type {
 import { useSyncStore, createDefaultVolumeIndicator } from '../../store/syncStore';
 import type { CrosshairSyncData, ChartType, ChartVisualSettings } from '../../store/syncStore';
 import { transport } from '../../transport/client';
-import type { Candle } from '../../transport/client';
+import type { Candle, TickData } from '../../transport/client';
+import { getMarketStatus } from '../../utils/marketHours';
+export { getMarketStatus };
 import { DrawingCanvas } from './DrawingCanvas';
 import { PriceCountdownPrimitive } from './PriceCountdownPrimitive';
 import {
@@ -35,7 +37,7 @@ import {
   synthesizeFormingFootprintBar,
   type FootprintBar,
 } from '../../indicators/primitives/FootprintPrimitive';
-import { UniversalIndicatorConnector, isVolumeIndicatorType } from '../../indicators/UniversalIndicatorConnector';
+import { UniversalIndicatorConnector, isVolumeIndicatorType, isFootprintImbalanceChartIndicator, isFvgIfvgIndicator, isBigTradesIndicator } from '../../indicators/UniversalIndicatorConnector';
 import {
   ChartHudController,
   ChartOhlcReadout,
@@ -43,7 +45,7 @@ import {
   ChartSubpaneLegendItem,
   ChartCollapsedIndicatorValues,
 } from './ChartHudController';
-import { mergeLiveCandleTick } from './liveCandleMerge';
+import { mergeLiveCandleTick, sanitizeOrderedCandles } from './liveCandleMerge';
 import type { IndicatorInstance } from '../../indicators/types';
 import { isLightColor } from '../../utils/colorUtils';
 import { getServerTimeSec, getServerTimeMs, recordServerTimestamp } from '../../utils/serverTime';
@@ -57,6 +59,7 @@ import {
 import { isChartTypeSupported } from '../../utils/chartTypeSupport';
 import { Globe, Clock, ChevronUp, ArrowUp, ArrowDown, Trash2, Minus, Maximize2, Minimize2, ChevronsRight, Code } from 'lucide-react';
 import { ChartContextMenu } from '../ContextMenu/ChartContextMenu';
+import { HeatmapChartView } from './HeatmapChartView';
 
 const ObjectTreeModal = React.lazy(() =>
   import('../Modals/ObjectTreeModal').then((m) => ({ default: m.ObjectTreeModal }))
@@ -80,6 +83,11 @@ import {
   formatCrosshairTimeInTimezone,
   type TimezoneItem,
 } from '../../utils/timezones';
+import {
+  isRangeTimeframe,
+  parseRangeTimeframe,
+  formatRangeBarCountdown,
+} from '../../utils/timeframeSupport';
 
 export { ALL_TIMEZONES, getTimezoneOffsetSeconds, type TimezoneItem };
 
@@ -103,7 +111,17 @@ function getEffectiveBarStep(candles: readonly Candle[], tf: string): number {
   const dur = getTimeframeDurationSeconds(tf);
   if (dur > 0) return dur;
   if (candles.length >= 2) {
-    return Math.max(1, candles[candles.length - 1].time - candles[candles.length - 2].time);
+    const start = Math.max(1, candles.length - 20);
+    const diffs: number[] = [];
+    for (let i = start; i < candles.length; i++) {
+      const d = candles[i].time - candles[i - 1].time;
+      if (d > 0) diffs.push(d);
+    }
+    if (diffs.length > 0) {
+      diffs.sort((a, b) => a - b);
+      const median = diffs[diffs.length >> 1];
+      return Math.max(1, Math.min(300, median));
+    }
   }
   return 60;
 }
@@ -153,7 +171,9 @@ function timestampToLogicalIndex(candles: readonly Candle[], tf: string, ts: num
 const paneSyncRegistry = new Map<string, { getCandles: () => Candle[]; getTimeframe: () => string }>();
 
 // Helper: duration of current timeframe in seconds (unambiguous parser)
+// Range timeframes (e.g. "20R", "40R") are price-based and return 0.
 function getTimeframeDurationSeconds(tf: string): number {
+  if (isRangeTimeframe(tf)) return 0;
   const t = tf.trim().toLowerCase();
   if (t === '1s') return 1;
   if (t === '5s') return 5;
@@ -182,6 +202,64 @@ function getTimeframeDurationSeconds(tf: string): number {
   return 60;
 }
 
+function computeBarCountdownDisplay(
+  lastCandle: Candle | undefined,
+  timeframe: string,
+  symbol: string,
+  tickSize: number,
+  showCountdownToBarClose: boolean | undefined
+): { countdown: string; showCountdown: boolean } {
+  const isMarketOpen = getMarketStatus(symbol).isOpen;
+  if (!isMarketOpen || showCountdownToBarClose === false || !lastCandle) {
+    return { countdown: '', showCountdown: false };
+  }
+
+  const rangeTicks = parseRangeTimeframe(timeframe);
+  if (rangeTicks !== null) {
+    const label = formatRangeBarCountdown(lastCandle, rangeTicks, tickSize);
+    return {
+      countdown: label,
+      showCountdown: label.length > 0,
+    };
+  }
+
+  const dur = getTimeframeDurationSeconds(timeframe);
+  if (dur <= 0) {
+    return { countdown: '', showCountdown: false };
+  }
+  const nowSec = getServerTimeSec();
+  const closeTs = lastCandle.time + dur;
+  if (nowSec >= closeTs + 2 * dur) {
+    return { countdown: '', showCountdown: false };
+  }
+
+  let rem = 0;
+  if (nowSec < closeTs) {
+    rem = closeTs - nowSec;
+  } else {
+    const currentBucketEnd = (Math.floor(nowSec / dur) + 1) * dur;
+    rem = currentBucketEnd - nowSec;
+  }
+  rem = Math.min(dur, Math.max(0, rem));
+
+  let formatted = '';
+  if (rem < 3600) {
+    const remM = Math.floor(rem / 60);
+    const remS = rem % 60;
+    formatted = `${String(remM).padStart(2, '0')}:${String(remS).padStart(2, '0')}`;
+  } else if (rem < 86400) {
+    const remH = Math.floor(rem / 3600);
+    const remM = Math.floor((rem % 3600) / 60);
+    const remS = rem % 60;
+    formatted = `${String(remH).padStart(2, '0')}:${String(remM).padStart(2, '0')}:${String(remS).padStart(2, '0')}`;
+  } else {
+    const remD = Math.floor(rem / 86400);
+    const remH = Math.floor((rem % 86400) / 3600);
+    formatted = `${remD}d ${remH}h`;
+  }
+  return { countdown: formatted, showCountdown: true };
+}
+
 export function normalizeSymbolKey(sym?: string): string {
   if (!sym) return '';
   const raw = sym.split(':').pop() || '';
@@ -189,64 +267,6 @@ export function normalizeSymbolKey(sym?: string): string {
   clean = clean.replace(/(PERP|SWAP)$/, '');
   clean = clean.replace(/(USDT|USDC|BUSD|FDUSD|TUSD)$/, 'USD');
   return clean;
-}
-
-export function getMarketStatus(symbol: string): { isOpen: boolean; label: string } {
-  const s = symbol.toUpperCase();
-  // Crypto pairs trade 24/7/365
-  if (
-    s.startsWith('BINANCE:') ||
-    s.startsWith('BYBIT:') ||
-    s.startsWith('COINBASE:') ||
-    s.endsWith('USDT') ||
-    s.endsWith('USDC') ||
-    s.endsWith('BTC') ||
-    s.endsWith('FDUSD') ||
-    s.endsWith('-USD') ||
-    (s.endsWith('EUR') && !s.includes('_')) ||
-    s.startsWith('BTC') ||
-    s.startsWith('ETH') ||
-    s.startsWith('SOL')
-  ) {
-    return { isOpen: true, label: 'Market Open' };
-  }
-
-  // Forex / CFDs / Commodities / Indices
-  const now = new Date();
-  const day = now.getUTCDay(); // 0 is Sunday, 5 is Friday, 6 is Saturday
-  const hour = now.getUTCHours();
-  const minute = now.getUTCMinutes();
-  const totalMin = hour * 60 + minute;
-
-  // Saturday: Closed all day
-  if (day === 6) {
-    return { isOpen: false, label: 'Market Closed' };
-  }
-
-  // Sunday: Opens at 21:00 UTC (5:00 PM ET)
-  if (day === 0) {
-    if (totalMin < 21 * 60) {
-      return { isOpen: false, label: 'Market Closed' };
-    }
-    return { isOpen: true, label: 'Market Open' };
-  }
-
-  // Friday: Closes at 21:00 UTC (5:00 PM ET)
-  if (day === 5) {
-    if (totalMin >= 21 * 60) {
-      return { isOpen: false, label: 'Market Closed' };
-    }
-    return { isOpen: true, label: 'Market Open' };
-  }
-
-  // Monday through Thursday rollover break (21:00 - 22:00 UTC) for CFDs/Indices/Metals
-  if (totalMin >= 21 * 60 && totalMin < 22 * 60) {
-    if (s.includes('SPX') || s.includes('NAS') || s.includes('US30') || s.includes('XAU') || s.includes('BCO') || s.includes('WTICO')) {
-      return { isOpen: false, label: 'Market Closed' };
-    }
-  }
-
-  return { isOpen: true, label: 'Market Open' };
 }
 
 export interface ChartPaneProps {
@@ -401,8 +421,13 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
   const symbol = useSyncStore((s) => s.panes[paneId]?.symbol || s.symbol);
   const timeframe = useSyncStore((s) => s.panes[paneId]?.timeframe || s.timeframe);
   const chartType = useSyncStore((s) => s.panes[paneId]?.chartType || s.chartType);
+  const isHeatmapMode = chartType === 'heatmap';
+  const [heatmapResetSignal, setHeatmapResetSignal] = useState(0);
   const timezone = useSyncStore((s) => s.panes[paneId]?.timezone || s.timezone);
-  const isSecondsTf = getTimeframeDurationSeconds(timeframe) < 60 || timeframe.trim().toLowerCase().endsWith('s');
+  const isSecondsTf =
+    isRangeTimeframe(timeframe) ||
+    getTimeframeDurationSeconds(timeframe) < 60 ||
+    timeframe.trim().toLowerCase().endsWith('s');
   const marketStatus = getMarketStatus(symbol);
   const [pricePrecision, setPricePrecision] = useState<number>(() => getPriceDecimals(symbol));
   const pricePrecisionRef = useRef<number>(pricePrecision);
@@ -420,6 +445,10 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
   const [showScrollToLatest, setShowScrollToLatest] = useState(false);
 
   const handleScrollToRealTime = useCallback(() => {
+    if (chartTypeRef.current === 'heatmap') {
+      setHeatmapResetSignal((n) => n + 1);
+      return;
+    }
     if (!chartApiRef.current) return;
     try {
       chartApiRef.current.timeScale().scrollToRealTime();
@@ -477,6 +506,47 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
   }, [indicatorsMap, paneId]);
   const indicatorsRef = useRef<IndicatorInstance[]>([]);
   indicatorsRef.current = indicators;
+  const loadedFpKeyRef = useRef<string>('');
+  const bigTradesConfigKey = useMemo(() => {
+    const active = indicators.filter((ind) => isBigTradesIndicator(ind.type) && ind.visible !== false);
+    if (active.length === 0) return '';
+    const hasUnlimited = active.some((ind) => ind.inputs?.maxDaysEnabled === false);
+    if (hasUnlimited) return 'all';
+    let maxD = 1;
+    for (const ind of active) {
+      const d = Number(ind.inputs?.maxDays ?? 10);
+      if (Number.isFinite(d) && d > maxD) maxD = d;
+    }
+    return String(Math.round(maxD));
+  }, [indicators]);
+  const hasActiveBigTrades = bigTradesConfigKey !== '';
+  const needsFootprintStream = useMemo(() => {
+    if (isHeatmapMode || !isChartTypeSupported(symbol, 'footprint').supported) {
+      return false;
+    }
+    if (
+      chartType === 'footprint' ||
+      orderflowSettings?.volProfileEnabled ||
+      orderflowSettings?.volProfileMode === 'profile' ||
+      orderflowSettings?.volProfileMode === 'both' ||
+      orderflowSettings?.volProfileMode === 'noCandle'
+    ) {
+      return true;
+    }
+    return indicators.some(
+      (ind) =>
+        ind.visible !== false &&
+        (isFootprintImbalanceChartIndicator(ind.type) ||
+          (isFvgIfvgIndicator(ind.type) && ind.inputs?.orderflowConfluence === true))
+    );
+  }, [isHeatmapMode, symbol, chartType, orderflowSettings, indicators]);
+  const firstLoadedCandleTimeSec = candlesData.length > 0 ? Number(candlesData[0].time) : 0;
+  const bigTradesTickCacheRef = useRef<{
+    symbol: string;
+    configKey: string;
+    coveredFromSec: number;
+    ticks: TickData[];
+  } | null>(null);
 
   // Ensure newly created pane registers its default indicators in global store if uninitialized
   useEffect(() => {
@@ -1010,7 +1080,7 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
           if (arr.length > 0) {
             const firstTime = arr[0].time;
             const lastTime = arr[arr.length - 1].time;
-            const dur = getTimeframeDurationSeconds(timeframeRef.current);
+            const dur = getEffectiveBarStep(arr, timeframeRef.current);
             if (sync.time >= firstTime && sync.time <= lastTime + dur) {
               let low = 0;
               let high = arr.length - 1;
@@ -1055,7 +1125,7 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
             let low = 0;
             let high = arr.length - 1;
             let found: Candle | null = null;
-            const dur = getTimeframeDurationSeconds(timeframeRef.current);
+            const dur = getEffectiveBarStep(arr, timeframeRef.current);
             if (sync.time >= arr[0].time && sync.time <= arr[arr.length - 1].time + dur) {
               while (low <= high) {
                 const mid = (low + high) >> 1;
@@ -1221,6 +1291,8 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
   const loadOlderCandlesRef = useRef<() => void>(() => {});
   const isInitialCandlesLoadedRef = useRef<boolean>(false);
   const prevLoadedSymbolRef = useRef<string | null>(null);
+  const fpTimesRef = useRef<Set<number>>(new Set());
+  const lastInitialLoadAtRef = useRef<number>(0);
 
   symbolRef.current = symbol;
   timeframeRef.current = timeframe;
@@ -1389,25 +1461,28 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
     if (!futureWhitespaceSeriesRef.current || candles.length === 0) return;
     const lastCandle = candles[candles.length - 1];
     const lastTime = lastCandle.time;
-    const step =
-      getTimeframeDurationSeconds(tf) ||
-      (candles.length >= 2 ? Math.max(1, lastTime - candles[candles.length - 2].time) : 60);
-
+    const isRange = getTimeframeDurationSeconds(tf) <= 0;
     const prev = whitespaceStateRef.current;
+
     if (
       !force &&
       prev &&
       prev.symbol === symbolRef.current &&
       prev.tf === tf &&
-      prev.step === step
+      prev.step > 0
     ) {
-      const barsAdvanced = Math.round((lastTime - prev.anchorTime) / step);
-      const remaining = prev.count - barsAdvanced;
-      if (barsAdvanced >= 0 && remaining >= 60 && minBars <= remaining) {
-        futureBarCountRef.current = remaining;
-        return;
+      const activeStep = isRange ? prev.step : getEffectiveBarStep(candles, tf);
+      if (activeStep === prev.step) {
+        const barsAdvanced = Math.round((lastTime - prev.anchorTime) / prev.step);
+        const remaining = prev.count - barsAdvanced;
+        if (barsAdvanced >= 0 && remaining >= 60 && minBars <= remaining) {
+          futureBarCountRef.current = remaining;
+          return;
+        }
       }
     }
+
+    const step = getEffectiveBarStep(candles, tf);
 
     const count = Math.max(300, minBars);
     futureBarCountRef.current = count;
@@ -1431,7 +1506,9 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
   const updateFutureWhitespaceRef = useRef<(candles: Candle[], tf: string, minBars?: number, force?: boolean) => void>(() => {});
   updateFutureWhitespaceRef.current = updateFutureWhitespace;
 
-  const applyChartTypeData = useCallback((ct: ChartType, candles: Candle[]) => {
+  const applyChartTypeData = useCallback((ct: ChartType, rawCandles: Candle[]) => {
+    if (ct === 'heatmap') return;
+    const candles = sanitizeOrderedCandles(rawCandles);
     if (!candles || candles.length === 0) return;
 
     const targetSeries = ensureSeriesForChartType(ct);
@@ -1469,29 +1546,16 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
     };
 
     if (candleSeriesRef.current) {
-      if (ct === 'footprint') {
-        candleSeriesRef.current.applyOptions({
-          visible: true,
-          upColor: 'transparent',
-          downColor: 'transparent',
-          borderUpColor: 'transparent',
-          borderDownColor: 'transparent',
-          wickUpColor: 'transparent',
-          wickDownColor: 'transparent',
-          ...priceLineOpts,
-        });
-      } else {
-        candleSeriesRef.current.applyOptions({
-          visible: isCandleType,
-          upColor: chartSettingsRef.current?.candleBodyUpColor || '#089981',
-          downColor: chartSettingsRef.current?.candleBodyDownColor || '#f23645',
-          borderUpColor: chartSettingsRef.current?.candleBorderUpColor || '#089981',
-          borderDownColor: chartSettingsRef.current?.candleBorderDownColor || '#f23645',
-          wickUpColor: chartSettingsRef.current?.candleWickUpColor || '#089981',
-          wickDownColor: chartSettingsRef.current?.candleWickDownColor || '#f23645',
-          ...(isCandleType ? priceLineOpts : { priceLineVisible: false, lastValueVisible: false }),
-        });
-      }
+      candleSeriesRef.current.applyOptions({
+        visible: isCandleType,
+        upColor: chartSettingsRef.current?.candleBodyUpColor || '#089981',
+        downColor: chartSettingsRef.current?.candleBodyDownColor || '#f23645',
+        borderUpColor: chartSettingsRef.current?.candleBorderUpColor || '#089981',
+        borderDownColor: chartSettingsRef.current?.candleBorderDownColor || '#f23645',
+        wickUpColor: chartSettingsRef.current?.candleWickUpColor || '#089981',
+        wickDownColor: chartSettingsRef.current?.candleWickDownColor || '#f23645',
+        ...(isCandleType ? priceLineOpts : { priceLineVisible: false, lastValueVisible: false }),
+      });
     }
 
     const ofs = orderflowSettingsRef.current;
@@ -1611,6 +1675,31 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
           renkoCurLastClose: curClose,
         };
         candleSeriesRef.current.setData(transformed);
+      } else if (ct === 'footprint') {
+        derivedBarsRef.current = null;
+        const fpTimes = fpTimesRef.current;
+        candleSeriesRef.current.setData(
+          candles.map((c) =>
+            fpTimes.has(c.time)
+              ? {
+                  time: c.time as Time,
+                  open: c.open,
+                  high: c.high,
+                  low: c.low,
+                  close: c.close,
+                  color: 'transparent',
+                  borderColor: 'transparent',
+                  wickColor: 'transparent',
+                }
+              : {
+                  time: c.time as Time,
+                  open: c.open,
+                  high: c.high,
+                  low: c.low,
+                  close: c.close,
+                }
+          )
+        );
       } else {
         derivedBarsRef.current = null;
         candleSeriesRef.current.setData(
@@ -1683,18 +1772,23 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
     const arr = candlesRef.current;
     if (arr.length === 0) return;
 
+    const reqSymbol = symbolRef.current;
+    const reqTimeframe = timeframeRef.current;
     const earliest = arr[0];
     isBackfillingRef.current = true;
     setIsBackfilling(true);
 
     try {
       const older = await transport.fetchCandles(
-        symbolRef.current,
-        timeframeRef.current,
+        reqSymbol,
+        reqTimeframe,
         undefined,
         earliest.time,
         200
       );
+      if (symbolRef.current !== reqSymbol || timeframeRef.current !== reqTimeframe) {
+        return;
+      }
 
       // Strict deduplication & chronological sorting: older candles must have time < earliest.time
       const uniqueOlder = older.filter((c) => c.time < earliest.time);
@@ -1724,15 +1818,26 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
       updateFutureWhitespaceRef.current(merged, timeframeRef.current);
       syncIndicators(merged);
 
-      // Backfill footprint orderflow clusters if footprint mode is active
+      // Backfill footprint orderflow clusters if footprint mode or an orderflow indicator is active
       const isFootprintActive = chartTypeRef.current === 'footprint';
-      if (isFootprintActive && footprintPrimitiveRef.current) {
+      const hasOrderflowPrim =
+        (indicatorConnectorRef.current?.hasFootprintImbalance() ?? false) ||
+        (indicatorConnectorRef.current?.hasFvgIfvgOrderflow() ?? false);
+      if ((isFootprintActive || hasOrderflowPrim) && isChartTypeSupported(reqSymbol, 'footprint').supported) {
         transport
-          .fetchFootprint(symbolRef.current, timeframeRef.current, undefined, earliest.time, 200)
+          .fetchFootprint(reqSymbol, reqTimeframe, undefined, earliest.time, 200)
           .then((rawOlderFp) => {
+            if (symbolRef.current !== reqSymbol || timeframeRef.current !== reqTimeframe) return;
             if (rawOlderFp && rawOlderFp.length > 0) {
               const adaptedOlder = rawOlderFp.map((b) => adaptBackendFootprintBar(b, lookupCandleByTime));
+              for (const b of adaptedOlder) {
+                fpTimesRef.current.add(Number(b.time));
+              }
               footprintPrimitiveRef.current?.prependBars(adaptedOlder);
+              indicatorConnectorRef.current?.setFootprintBars(adaptedOlder);
+              if (chartTypeRef.current === 'footprint') {
+                applyChartTypeDataRef.current('footprint', candlesRef.current);
+              }
             }
           })
           .catch((fpErr) => {
@@ -1772,13 +1877,23 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
     const arr = candlesRef.current;
     if (!sym || !tf || !isInitialCandlesLoadedRef.current || arr.length === 0) return;
 
+    if (!getMarketStatus(sym).isOpen && reason !== 'forced' && reason !== 'live_gap') {
+      if (pendingSeriesFlushRef.current) {
+        pendingSeriesFlushRef.current = false;
+        applyChartTypeDataRef.current(chartTypeRef.current, arr);
+        setCandlesData([...arr]);
+      }
+      return;
+    }
+
     const lastBar = arr[arr.length - 1];
+    const isRange = isRangeTimeframe(tf);
     const dur = Math.max(1, getTimeframeDurationSeconds(tf));
     const nowSec = Math.floor(now / 1000);
     const elapsedSec = nowSec - lastBar.time;
 
-    // Check if more than 1 timeframe interval has elapsed since the last bar
-    const isGapPossible = elapsedSec >= dur * 1.5;
+    // Range bars have variable duration; avoid false gap alarms on quiet periods.
+    const isGapPossible = isRange ? elapsedSec >= 300 : elapsedSec >= dur * 1.5;
 
     if (!isGapPossible && reason !== 'forced' && reason !== 'live_gap') {
       // No gap, but if live updates arrived while invisible or occluded, flush them to canvas
@@ -1792,7 +1907,7 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
 
     isReconcilingRef.current = true;
     try {
-      const estimatedMissingBars = Math.ceil(elapsedSec / dur);
+      const estimatedMissingBars = isRange ? 100 : Math.ceil(elapsedSec / dur);
       // Fetch enough candles to cover the gap plus generous safety overlap for seamless stitching
       const fetchCount = Math.min(1000, Math.max(50, estimatedMissingBars + 20));
 
@@ -1824,8 +1939,13 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
       for (const rc of recentCandles) {
         const existing = candleMap.get(rc.time);
         if (!existing) {
+          if (isRange && rc.time < lastExistingTime) {
+            // Range bar timestamps are path-dependent from window start; avoid injecting misaligned old splits.
+            continue;
+          }
           candleMap.set(rc.time, rc);
         } else if (rc.time < lastExistingTime) {
+          if (isRange) continue;
           // Closed bar: trust server-calculated candle
           candleMap.set(rc.time, rc);
         } else {
@@ -1850,8 +1970,17 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
       syncIndicators(merged);
 
       if (merged.length > 0 && priceCountdownPrimitiveRef.current) {
+        const latestMerged = merged[merged.length - 1];
+        const cd = computeBarCountdownDisplay(
+          latestMerged,
+          tf,
+          sym,
+          tickSizeRef.current,
+          chartSettingsRef.current?.showCountdownToBarClose
+        );
         priceCountdownPrimitiveRef.current.updateData({
-          price: merged[merged.length - 1].close,
+          price: latestMerged.close,
+          ...cd,
         });
       }
       pendingSeriesFlushRef.current = false;
@@ -1897,54 +2026,21 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
       const nextTimeStr = `${h}:${m}:${s}`;
       setCurrentTimeStr((prev) => (prev === nextTimeStr ? prev : nextTimeStr));
 
-      // 2. Bar close countdown
+      // 2. Bar close countdown (time-based MM:SS or Range bar ticks remaining)
       const arr = candlesRef.current;
       if (arr.length > 0) {
         const lastCandle = arr[arr.length - 1];
-        const dur = getTimeframeDurationSeconds(timeframe);
-        const nowSec = getServerTimeSec();
-
-        // Calculate countdown to period close.
-        // If the last candle is currently open, count down to its closeTs.
-        // In low-volume markets when waiting for the next trade to arrive, count down to the current wall-clock bucket end.
-        const closeTs = lastCandle.time + dur;
-        const isMarketOpen = getMarketStatus(symbol).isOpen;
-        const isActivelyTrading = isMarketOpen && (nowSec < closeTs + 2 * dur);
-        const shouldShowCountdown = isActivelyTrading && chartSettings.showCountdownToBarClose !== false;
-
-        let formattedCountdown = '';
-        if (shouldShowCountdown) {
-          let rem = 0;
-          if (nowSec < closeTs) {
-            rem = closeTs - nowSec;
-          } else if (dur > 0) {
-            const currentBucketEnd = (Math.floor(nowSec / dur) + 1) * dur;
-            rem = currentBucketEnd - nowSec;
-          }
-          if (dur > 0) {
-            rem = Math.min(dur, Math.max(0, rem));
-          }
-
-          if (rem < 3600) {
-            const remM = Math.floor(rem / 60);
-            const remS = rem % 60;
-            formattedCountdown = `${String(remM).padStart(2, '0')}:${String(remS).padStart(2, '0')}`;
-          } else if (rem < 86400) {
-            const remH = Math.floor(rem / 3600);
-            const remM = Math.floor((rem % 3600) / 60);
-            const remS = rem % 60;
-            formattedCountdown = `${String(remH).padStart(2, '0')}:${String(remM).padStart(2, '0')}:${String(remS).padStart(2, '0')}`;
-          } else {
-            const remD = Math.floor(rem / 86400);
-            const remH = Math.floor((rem % 86400) / 3600);
-            formattedCountdown = `${remD}d ${remH}h`;
-          }
-        }
+        const cd = computeBarCountdownDisplay(
+          lastCandle,
+          timeframe,
+          symbol,
+          tickSizeRef.current,
+          chartSettings.showCountdownToBarClose
+        );
 
         priceCountdownPrimitiveRef.current?.updateData({
-          countdown: formattedCountdown,
           price: lastCandle.close,
-          showCountdown: shouldShowCountdown,
+          ...cd,
         });
       }
     };
@@ -2284,7 +2380,12 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
           });
         }
       }
-      if (logicalRange && logicalRange.from < 50) {
+      if (
+        logicalRange &&
+        logicalRange.from < 30 &&
+        isInitialCandlesLoadedRef.current &&
+        Date.now() - lastInitialLoadAtRef.current > 800
+      ) {
         loadOlderCandlesRef.current();
       }
 
@@ -2440,7 +2541,10 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
   // Update chart timeScale and localization formatters whenever timeframe or timezone changes
   useEffect(() => {
     if (!chartApiRef.current) return;
-    const isSec = getTimeframeDurationSeconds(timeframe) < 60 || timeframe.trim().toLowerCase().endsWith('s');
+    const isSec =
+      isRangeTimeframe(timeframe) ||
+      getTimeframeDurationSeconds(timeframe) < 60 ||
+      timeframe.trim().toLowerCase().endsWith('s');
     chartApiRef.current.applyOptions({
       timeScale: {
         secondsVisible: isSec,
@@ -2469,10 +2573,10 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
     return undefined;
   }, []);
 
-  // Auto-fallback from footprint to candles if active symbol does not support L2 orderflow
+  // Auto-fallback from L2-only modes (footprint, heatmap) to candles on L1 symbols
   useEffect(() => {
-    if (chartType === 'footprint') {
-      const support = isChartTypeSupported(symbol, 'footprint');
+    if (chartType === 'footprint' || chartType === 'heatmap') {
+      const support = isChartTypeSupported(symbol, chartType);
       if (!support.supported) {
         useSyncStore.getState().updatePaneConfig(paneId, { chartType: 'candles' });
       }
@@ -2481,6 +2585,7 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
 
   // Update visible series depending on chartType
   useEffect(() => {
+    if (chartType === 'heatmap') return;
     if (candlesRef.current.length > 0) {
       applyChartTypeData(chartType, candlesRef.current);
     }
@@ -2567,8 +2672,14 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
         transport.fetchFootprint(symbolRef.current, timeframeRef.current, undefined, undefined, Math.max(200, candlesRef.current.length))
           .then((rawBars) => {
             if (rawBars && rawBars.length > 0) {
+              loadedFpKeyRef.current = `${symbolRef.current}::${timeframeRef.current}`;
               const adapted = rawBars.map((b) => adaptBackendFootprintBar(b, lookupCandleByTime));
+              fpTimesRef.current = new Set(adapted.map((b) => Number(b.time)));
               footprintPrimitiveRef.current?.updateData(adapted);
+              indicatorConnectorRef.current?.setFootprintBars(adapted);
+              if (chartTypeRef.current === 'footprint') {
+                applyChartTypeDataRef.current('footprint', candlesRef.current);
+              }
             }
           })
           .catch((err) => console.warn('[ChartPane] Footprint history fetch error:', err));
@@ -2577,6 +2688,171 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
       footprintPrimitiveRef.current?.setOptions({ visible: false });
     }
   }, [chartType, applyChartTypeData, lookupCandleByTime]);
+
+  // Keep indicator connector precision & tick size synchronized
+  useEffect(() => {
+    indicatorConnectorRef.current?.setPricePrecision(pricePrecision);
+  }, [pricePrecision]);
+
+  useEffect(() => {
+    indicatorConnectorRef.current?.setTickSize(tickSize);
+  }, [tickSize]);
+
+  // Fetch L2 footprint delta history when an orderflow indicator is added onto an already-loaded chart
+  useEffect(() => {
+    const hasOrderflowPrim = indicators.some(
+      (ind) =>
+        isFootprintImbalanceChartIndicator(ind.type) ||
+        (isFvgIfvgIndicator(ind.type) && ind.inputs?.orderflowConfluence === true)
+    );
+    const fpKey = `${symbol}::${timeframe}`;
+    if (
+      !hasOrderflowPrim ||
+      candlesRef.current.length === 0 ||
+      loadedFpKeyRef.current === fpKey ||
+      !isChartTypeSupported(symbol, 'footprint').supported
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    loadedFpKeyRef.current = fpKey;
+    transport
+      .fetchFootprint(symbol, timeframe, undefined, undefined, Math.max(200, candlesRef.current.length))
+      .then((rawBars) => {
+        if (cancelled) return;
+        if (rawBars && rawBars.length > 0) {
+          const adapted = rawBars.map((b) => adaptBackendFootprintBar(b, lookupCandleByTime));
+          footprintPrimitiveRef.current?.updateData(adapted);
+          indicatorConnectorRef.current?.setFootprintBars(adapted);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          loadedFpKeyRef.current = '';
+          console.warn('[ChartPane] Heatmap footprint fetch error:', err);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [indicators, symbol, timeframe, lookupCandleByTime]);
+
+  // Stream live trade executions when Big Trades indicator is active
+  useEffect(() => {
+    if (!hasActiveBigTrades) {
+      return;
+    }
+    const unsubTicks = transport.subscribeTicks(symbol, (tick) => {
+      indicatorConnectorRef.current?.processRealtimeTick(tick);
+    });
+    return () => {
+      unsubTicks();
+    };
+  }, [symbol, hasActiveBigTrades]);
+
+  // Fetch historical ticks progressively backwards across all loaded candles (up to maxDays / 30h)
+  useEffect(() => {
+    if (!bigTradesConfigKey || firstLoadedCandleTimeSec <= 0) {
+      return;
+    }
+
+    const ac = new AbortController();
+    let cancelled = false;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const arr = candlesRef.current;
+    const lastCandleTimeSec = arr.length > 0 ? Number(arr[arr.length - 1].time) : nowSec;
+    const targetToSec = arr.length > 0 ? Math.max(lastCandleTimeSec + 300, Math.min(nowSec, lastCandleTimeSec + 3600)) : nowSec;
+    const maxDaysFromSec =
+      bigTradesConfigKey === 'all'
+        ? firstLoadedCandleTimeSec
+        : nowSec - Number(bigTradesConfigKey) * 86400;
+    const SLICE_SEC = 3 * 3600;
+    const MAX_SLICES = 10;
+    const SLICE_TICK_LIMIT = 250000;
+    const MAX_TOTAL_TICKS = 900000;
+    const earliestCappedSec = Math.max(
+      firstLoadedCandleTimeSec,
+      maxDaysFromSec,
+      targetToSec - SLICE_SEC * MAX_SLICES
+    );
+
+    const tickKey = (t: TickData): number =>
+      typeof t.time_nano === 'number' && t.time_nano > 0 ? t.time_nano : t.time * 1_000_000_000;
+
+    const existing = bigTradesTickCacheRef.current;
+    const reuseCache =
+      existing &&
+      existing.symbol === symbol &&
+      existing.configKey === bigTradesConfigKey &&
+      existing.ticks.length > 0;
+
+    if (reuseCache && existing.coveredFromSec <= earliestCappedSec) {
+      indicatorConnectorRef.current?.setHistoricalTicks(existing.ticks);
+      return;
+    }
+
+    let mergedTicks: TickData[] = reuseCache ? existing.ticks.slice() : [];
+    let curTo = reuseCache ? existing.coveredFromSec : targetToSec;
+    let earliestNano =
+      mergedTicks.length > 0 ? tickKey(mergedTicks[0]) : Number.POSITIVE_INFINITY;
+
+    const loadSlices = async () => {
+      let slicesFetched = 0;
+      while (!cancelled && curTo > earliestCappedSec && slicesFetched < MAX_SLICES && mergedTicks.length < MAX_TOTAL_TICKS) {
+        const curFrom = Math.max(earliestCappedSec, curTo - SLICE_SEC);
+        if (curFrom >= curTo) break;
+
+        let sliceTicks: TickData[] = [];
+        try {
+          sliceTicks = await transport.fetchTicks(symbol, curFrom, curTo, SLICE_TICK_LIMIT, ac.signal);
+        } catch {
+          break;
+        }
+        if (cancelled) return;
+        slicesFetched++;
+
+        if (sliceTicks.length > 0) {
+          const olderPart = Number.isFinite(earliestNano)
+            ? sliceTicks.filter((t) => tickKey(t) < earliestNano)
+            : sliceTicks;
+          if (olderPart.length > 0) {
+            mergedTicks = olderPart.concat(mergedTicks);
+            earliestNano = tickKey(mergedTicks[0]);
+            bigTradesTickCacheRef.current = {
+              symbol,
+              configKey: bigTradesConfigKey,
+              coveredFromSec: curFrom,
+              ticks: mergedTicks,
+            };
+            indicatorConnectorRef.current?.setHistoricalTicks(mergedTicks);
+          }
+        }
+
+        curTo = curFrom;
+      }
+
+      if (!cancelled) {
+        bigTradesTickCacheRef.current = {
+          symbol,
+          configKey: bigTradesConfigKey,
+          coveredFromSec: Math.min(curTo, earliestCappedSec),
+          ticks: mergedTicks,
+        };
+        if (mergedTicks.length > 0) {
+          indicatorConnectorRef.current?.setHistoricalTicks(mergedTicks);
+        }
+      }
+    };
+
+    void loadSlices();
+
+    return () => {
+      cancelled = true;
+      ac.abort();
+    };
+  }, [symbol, bigTradesConfigKey, firstLoadedCandleTimeSec]);
 
   // Synchronize Orderflow / Footprint options dynamically without triggering re-fetch
   useEffect(() => {
@@ -2660,8 +2936,15 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
       priceLineWidth: (chartSettings.symbolPriceLineWidth || 1) as 1 | 2 | 3 | 4,
     };
 
+    const cd = computeBarCountdownDisplay(
+      candlesRef.current[candlesRef.current.length - 1],
+      timeframe,
+      symbol,
+      tickSizeRef.current,
+      chartSettings.showCountdownToBarClose
+    );
     priceCountdownPrimitiveRef.current?.updateData({
-      showCountdown: getMarketStatus(symbol).isOpen && chartSettings.showCountdownToBarClose !== false,
+      ...cd,
       visible: isLastValueVisible,
     });
 
@@ -2948,25 +3231,47 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
     }
   };
 
-  // Reset chart view (Alt + R)
+  // Reset chart view (Alt + R) - scoped strictly to this pane (never resets sibling charts via Date Range Lock)
   const handleResetChartView = useCallback(() => {
-    resetAutoScale();
-    if (chartApiRef.current) {
-      chartApiRef.current.timeScale().resetTimeScale();
+    if (chartTypeRef.current === 'heatmap') {
+      setHeatmapResetSignal((n) => n + 1);
+      return;
+    }
+    isApplyingSyncRangeRef.current = true;
+    try {
+      resetAutoScale();
+      if (chartApiRef.current) {
+        chartApiRef.current.timeScale().resetTimeScale();
+      }
+    } finally {
+      requestAnimationFrame(() => {
+        isApplyingSyncRangeRef.current = false;
+      });
     }
   }, []);
 
-  // Global Alt + R shortcut to reset chart view
+  // Global Alt + R shortcut to reset only the active chart pane view
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.altKey && e.key.toLowerCase() === 'r') {
+      if (isGrid && useSyncStore.getState().activePaneId !== paneId) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.altKey && (e.key.toLowerCase() === 'r' || e.code === 'KeyR')) {
         e.preventDefault();
         handleResetChartView();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [handleResetChartView]);
+  }, [handleResetChartView, isGrid, paneId]);
 
   // Right-click context menu handler
   const handleContextMenu = (e: React.MouseEvent) => {
@@ -3000,11 +3305,15 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
     });
   };
 
-  // Load historical data AND subscribe to real-time stream
+  // Load historical data AND subscribe to real-time stream (bypassed when L2 Heatmap owns the pane)
   useEffect(() => {
+    if (isHeatmapMode) {
+      setIsLoading(false);
+      setError(null);
+      return;
+    }
     let isCancelled = false;
     let wsCleanup: (() => void) | null = null;
-    let fpWsCleanup: (() => void) | null = null;
     let hudRafId: number | null = null;
     let candlesRafId: number | null = null;
     let candlesTimeoutId: ReturnType<typeof setTimeout> | null = null;
@@ -3015,19 +3324,38 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
     setIsLoading(true);
     setError(null);
     setIsWsActive(false);
+    setIsBackfilling(false);
     hasMoreHistoryRef.current = true;
     isBackfillingRef.current = false;
+    fpTimesRef.current.clear();
+    footprintPrimitiveRef.current?.updateData([]);
 
     const loadAndStream = async () => {
       try {
-        const candles = await transport.fetchCandles(symbol, timeframe, undefined, undefined, 200);
+        const rawCandles = await transport.fetchCandles(symbol, timeframe, undefined, undefined, 200);
         if (isCancelled) return;
 
+        const candles = sanitizeOrderedCandles(rawCandles);
         if (candles.length === 0) {
           setError('No candle data received');
           setIsLoading(false);
           return;
         }
+
+        const detectedDecimals = detectPrecisionFromCandles(candles, symbol);
+        const detectedTick = detectTickSizeFromCandles(candles, symbol);
+        setPricePrecision(detectedDecimals);
+        indicatorConnectorRef.current?.setPricePrecision(detectedDecimals);
+        setTickSize(detectedTick);
+        indicatorConnectorRef.current?.setTickSize(detectedTick);
+        const formatConfig = getPriceFormatConfig(detectedDecimals, detectedTick);
+        // Apply priceFormat before setData so LWC does not run _updateOptions() on stale cached pane items
+        ensureSeriesForChartType(chartTypeRef.current);
+        candleSeriesRef.current?.applyOptions({ priceFormat: formatConfig });
+        barSeriesRef.current?.applyOptions({ priceFormat: formatConfig });
+        lineSeriesRef.current?.applyOptions({ priceFormat: formatConfig });
+        areaSeriesRef.current?.applyOptions({ priceFormat: formatConfig });
+        baselineSeriesRef.current?.applyOptions({ priceFormat: formatConfig });
 
         candlesRef.current = [...candles];
         setCandlesData([...candles]);
@@ -3037,28 +3365,34 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
         indicatorConnectorRef.current?.updateContext(symbol, timeframe);
         syncIndicators(candles);
 
+        loadedFpKeyRef.current = '';
         const isFootprintActive = chartTypeRef.current === 'footprint';
-        if (isFootprintActive && isChartTypeSupported(symbol, 'footprint').supported) {
+        const hasOrderflowPrim = indicatorsRef.current.some(
+          (ind) =>
+            isFootprintImbalanceChartIndicator(ind.type) ||
+            (isFvgIfvgIndicator(ind.type) && ind.inputs?.orderflowConfluence === true)
+        );
+        if ((isFootprintActive || hasOrderflowPrim) && isChartTypeSupported(symbol, 'footprint').supported) {
+          loadedFpKeyRef.current = `${symbol}::${timeframe}`;
           transport.fetchFootprint(symbol, timeframe, undefined, undefined, Math.max(200, candles.length))
             .then((rawBars) => {
+              if (isCancelled) return;
               if (rawBars && rawBars.length > 0) {
                 const adapted = rawBars.map((b) => adaptBackendFootprintBar(b, lookupCandleByTime));
+                fpTimesRef.current = new Set(adapted.map((b) => Number(b.time)));
                 footprintPrimitiveRef.current?.updateData(adapted);
+                indicatorConnectorRef.current?.setFootprintBars(adapted);
+                if (chartTypeRef.current === 'footprint') {
+                  const prevRange = chartApiRef.current?.timeScale().getVisibleLogicalRange() ?? null;
+                  applyChartTypeDataRef.current('footprint', candlesRef.current);
+                  if (prevRange) {
+                    chartApiRef.current?.timeScale().setVisibleLogicalRange(prevRange);
+                  }
+                }
               }
             })
             .catch((err) => console.warn('[ChartPane] Footprint fetch error:', err));
         }
-
-        const detectedDecimals = detectPrecisionFromCandles(candles, symbol);
-        const detectedTick = detectTickSizeFromCandles(candles, symbol);
-        setPricePrecision(detectedDecimals);
-        setTickSize(detectedTick);
-        const formatConfig = getPriceFormatConfig(detectedDecimals, detectedTick);
-        candleSeriesRef.current?.applyOptions({ priceFormat: formatConfig });
-        barSeriesRef.current?.applyOptions({ priceFormat: formatConfig });
-        lineSeriesRef.current?.applyOptions({ priceFormat: formatConfig });
-        areaSeriesRef.current?.applyOptions({ priceFormat: formatConfig });
-        baselineSeriesRef.current?.applyOptions({ priceFormat: formatConfig });
 
         const isFirstLoad = !isInitialCandlesLoadedRef.current;
         const isSymbolChange = prevLoadedSymbolRef.current !== null && prevLoadedSymbolRef.current !== symbol;
@@ -3066,6 +3400,7 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
         prevLoadedSymbolRef.current = symbol;
         prevLoadedTimeframeRef.current = timeframe;
         isInitialCandlesLoadedRef.current = true;
+        lastInitialLoadAtRef.current = Date.now();
 
         // Position viewport to keep last price visible
         if (isFirstLoad || isSymbolChange) {
@@ -3143,10 +3478,17 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
         hudController.setHoveredIndicatorValues(null);
 
         // Initialize Price & Countdown badge on price scale canvas
+        const initialCd = computeBarCountdownDisplay(
+          last,
+          timeframe,
+          symbol,
+          detectedTick,
+          chartSettings.showCountdownToBarClose
+        );
         priceCountdownPrimitiveRef.current?.updateData({
           price: last.close,
           pricePrecision: detectedDecimals,
-          showCountdown: getMarketStatus(symbol).isOpen && chartSettings.showCountdownToBarClose !== false,
+          ...initialCd,
         });
 
         setIsLoading(false);
@@ -3416,17 +3758,39 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
               }
             }
           } else {
-            candleSeriesRef.current?.update({
-              time: timeVal,
-              open: candle.open,
-              high: candle.high,
-              low: candle.low,
-              close: candle.close,
-            });
+            const hideFpCandle = ct === 'footprint' && fpTimesRef.current.has(candle.time);
+            candleSeriesRef.current?.update(
+              hideFpCandle
+                ? {
+                    time: timeVal,
+                    open: candle.open,
+                    high: candle.high,
+                    low: candle.low,
+                    close: candle.close,
+                    color: 'transparent',
+                    borderColor: 'transparent',
+                    wickColor: 'transparent',
+                  }
+                : {
+                    time: timeVal,
+                    open: candle.open,
+                    high: candle.high,
+                    low: candle.low,
+                    close: candle.close,
+                  }
+            );
           }
 
+          const cd = computeBarCountdownDisplay(
+            candle,
+            timeframeRef.current,
+            symbolRef.current,
+            tickSizeRef.current,
+            chartSettingsRef.current?.showCountdownToBarClose
+          );
           priceCountdownPrimitiveRef.current?.updateData({
             price: candle.close,
+            ...(isRangeTimeframe(timeframeRef.current) ? cd : {}),
           });
         };
 
@@ -3434,11 +3798,13 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
           tickRafId = null;
           if (isCancelled) return;
 
-          if (pendingFpBars.size > 0 && footprintPrimitiveRef.current) {
+          if (pendingFpBars.size > 0 && (footprintPrimitiveRef.current || indicatorConnectorRef.current?.hasFootprintImbalance() || indicatorConnectorRef.current?.hasFvgIfvgOrderflow())) {
             try {
               const sortedFpBars = Array.from(pendingFpBars.values()).sort((a, b) => a.time - b.time);
               for (const fpBar of sortedFpBars) {
-                footprintPrimitiveRef.current.upsertBar(fpBar);
+                fpTimesRef.current.add(Number(fpBar.time));
+                footprintPrimitiveRef.current?.upsertBar(fpBar);
+                indicatorConnectorRef.current?.upsertFootprintBar(fpBar);
               }
             } catch (e) {
               console.error('[ChartPane] Error updating batched footprint bar:', e);
@@ -3463,14 +3829,28 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
               // An earlier closed/finalized bar was updated (or inserted) — LWC's update() rejects
               // timestamps older than the active tip, so apply an atomic setData preserving scroll.
               const prevRange = chartApiRef.current?.timeScale().getVisibleLogicalRange() ?? null;
-              applyChartTypeDataRef.current(chartTypeRef.current, candlesRef.current);
-              if (prevRange) {
-                chartApiRef.current?.timeScale().setVisibleLogicalRange(prevRange);
+              const prevSyncFlag = isApplyingSyncRangeRef.current;
+              isApplyingSyncRangeRef.current = true;
+              try {
+                applyChartTypeDataRef.current(chartTypeRef.current, candlesRef.current);
+                if (prevRange) {
+                  chartApiRef.current?.timeScale().setVisibleLogicalRange(prevRange);
+                }
+              } finally {
+                isApplyingSyncRangeRef.current = prevSyncFlag;
               }
               const latestBar = candlesRef.current[candlesRef.current.length - 1];
               if (latestBar) {
+                const cd = computeBarCountdownDisplay(
+                  latestBar,
+                  timeframeRef.current,
+                  symbolRef.current,
+                  tickSizeRef.current,
+                  chartSettingsRef.current?.showCountdownToBarClose
+                );
                 priceCountdownPrimitiveRef.current?.updateData({
                   price: latestBar.close,
+                  ...(isRangeTimeframe(timeframeRef.current) ? cd : {}),
                 });
                 const chg = latestBar.close - latestBar.open;
                 const chgPct = latestBar.open > 0 ? (chg / latestBar.open) * 100 : 0;
@@ -3528,7 +3908,7 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
           }
         };
 
-        // Subscribe to live kline stream (WebSocket for Binance, Poll for OANDA)
+        // Subscribe to live kline stream directly without client-side rAF coalescing
         wsCleanup = transport.subscribeLiveKline(symbol, timeframe, (liveCandle) => {
           if (isCancelled) return;
           setIsWsActive(true);
@@ -3559,17 +3939,15 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
 
           const openedNewBar = (aggregatedCandle.time as number) > prevLastTime;
           scheduleCandlesUpdate(openedNewBar);
-          if (openedNewBar) {
-            updateFutureWhitespaceRef.current(arr, timeframeRef.current);
-            if (mergeRes.needsCatchUp) {
-              // Gap between last known bar and incoming bar! Trigger immediate catch-up backfill
-              reconcileCatchUpRef.current('live_gap');
-            }
+          if (openedNewBar && mergeRes.needsCatchUp) {
+            // Gap between last known bar and incoming bar! Trigger immediate catch-up backfill
+            reconcileCatchUpRef.current('live_gap');
           }
 
           // Ensure the active forming candle immediately has its footprint bar rendered & updated
           const isFpActive = chartTypeRef.current === 'footprint';
-          const isRealL2Symbol = symbol.startsWith('DATABRIDGE:');
+          const symUpper = symbol.toUpperCase();
+          const isRealL2Symbol = symUpper.startsWith('DATABRIDGE:');
           if (isFpActive && footprintPrimitiveRef.current) {
             const candleTimeSec = typeof aggregatedCandle.time === 'number' ? aggregatedCandle.time : Math.floor(new Date(aggregatedCandle.time).getTime() / 1000);
             const existingFp = pendingFpBars.get(candleTimeSec) || footprintPrimitiveRef.current.getBar(candleTimeSec);
@@ -3663,48 +4041,44 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
             }
           }
 
-          // Throttle incoming real-time WebSocket tick series dispatches and footprint updates
-          // using requestAnimationFrame, batching rapid ticks per frame (60Hz / 144Hz)
-          pendingTickCandles.set(aggregatedCandle.time as number, aggregatedCandle);
-          scheduleTickDispatch();
+          if (pendingFpBars.size > 0) {
+            scheduleTickDispatch();
+          }
+
+          if (!isVisibleRef.current) {
+            pendingTickCandles.set(aggregatedCandle.time as number, aggregatedCandle);
+            pendingSeriesFlushRef.current = true;
+          } else if (pendingHistoricalSync) {
+            pendingTickCandles.set(aggregatedCandle.time as number, aggregatedCandle);
+            scheduleTickDispatch();
+          } else {
+            try {
+              applySeriesUpdate(aggregatedCandle);
+            } catch {
+              applyChartTypeDataRef.current(chartTypeRef.current, candlesRef.current);
+            }
+            if (openedNewBar) {
+              updateFutureWhitespaceRef.current(arr, timeframeRef.current);
+            }
+            if (indicatorsRef.current.length > 0) {
+              indicatorConnectorRef.current?.updateRealtimeCandle(aggregatedCandle);
+            }
+            const chg = aggregatedCandle.close - aggregatedCandle.open;
+            const chgPct = aggregatedCandle.open > 0 ? (chg / aggregatedCandle.open) * 100 : 0;
+            scheduleHudUpdate({
+              open: aggregatedCandle.open,
+              high: aggregatedCandle.high,
+              low: aggregatedCandle.low,
+              close: aggregatedCandle.close,
+              volume: aggregatedCandle.volume,
+              change: chg,
+              changePercent: chgPct,
+            });
+          }
         } catch (seriesErr) {
           console.warn('[Live Candle Update Warning]', seriesErr);
         }
-        });
-
-        // Subscribe to live institutional Footprint stream if active
-        fpWsCleanup = transport.subscribeFootprint(symbol, timeframe, (fp) => {
-          if (isCancelled) return;
-          setIsWsActive(true);
-          try {
-            const adapted = adaptBackendFootprintBar(fp, lookupCandleByTime);
-
-            const liveCandle: Candle = {
-              time: adapted.time,
-              open: adapted.open,
-              high: adapted.high,
-              low: adapted.low,
-              close: adapted.close,
-              volume: adapted.totalVolume,
-            };
-
-            // Keep candlesRef in sync so other components and timers have the live price
-            if (candlesRef.current.length > 0) {
-              const lastIdx = candlesRef.current.length - 1;
-              if (candlesRef.current[lastIdx].time === adapted.time) {
-                candlesRef.current[lastIdx] = liveCandle;
-              } else if (adapted.time > (candlesRef.current[lastIdx].time as number)) {
-                candlesRef.current.push(liveCandle);
-              }
-            }
-
-            pendingFpBars.set(adapted.time, adapted);
-            pendingTickCandles.set(liveCandle.time as number, liveCandle);
-            scheduleTickDispatch();
-          } catch (e) {
-            console.error('[ChartPane] Error updating footprint bar:', e);
-          }
-        });
+        }, { immediate: true });
       } catch (err) {
         if (!isCancelled) {
           setError(err instanceof Error ? err.message : 'Error fetching candles');
@@ -3738,11 +4112,83 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
       if (wsCleanup) {
         wsCleanup();
       }
-      if (fpWsCleanup) {
-        fpWsCleanup();
-      }
     };
-  }, [symbol, timeframe]);
+  }, [symbol, timeframe, isHeatmapMode]);
+
+  // Subscribe to institutional L2 Footprint stream ONLY when Footprint view, Volume Profile, or an orderflow indicator is active
+  useEffect(() => {
+    if (!needsFootprintStream) {
+      return;
+    }
+    let cancelled = false;
+    const unsubFp = transport.subscribeFootprint(symbol, timeframe, (fp) => {
+      if (cancelled) return;
+      setIsWsActive(true);
+      try {
+        const adapted = adaptBackendFootprintBar(fp, lookupCandleByTime);
+        fpTimesRef.current.add(Number(adapted.time));
+        footprintPrimitiveRef.current?.upsertBar(adapted);
+        indicatorConnectorRef.current?.upsertFootprintBar(adapted);
+
+        if (chartTypeRef.current === 'footprint') {
+          const arr = candlesRef.current;
+          const last = arr.length > 0 ? arr[arr.length - 1] : null;
+          let mergedCandle: Candle = {
+            time: adapted.time,
+            open: adapted.open,
+            high: adapted.high,
+            low: adapted.low,
+            close: adapted.close,
+            volume: adapted.totalVolume,
+          };
+          let isOutOfOrder = false;
+          if (last && last.time === adapted.time) {
+            mergedCandle = {
+              time: adapted.time,
+              open: last.open > 0 ? last.open : adapted.open,
+              high: Math.max(last.high, adapted.high),
+              low: last.low > 0 ? Math.min(last.low, adapted.low) : adapted.low,
+              close: adapted.close,
+              volume: Math.max(last.volume || 0, adapted.totalVolume || 0),
+            };
+            arr[arr.length - 1] = mergedCandle;
+          } else if (!last || adapted.time > (last.time as number)) {
+            arr.push(mergedCandle);
+          } else {
+            isOutOfOrder = true;
+          }
+
+          if (isVisibleRef.current && candleSeriesRef.current) {
+            if (isOutOfOrder) {
+              const prevRange = chartApiRef.current?.timeScale().getVisibleLogicalRange() ?? null;
+              applyChartTypeDataRef.current('footprint', arr);
+              if (prevRange) {
+                chartApiRef.current?.timeScale().setVisibleLogicalRange(prevRange);
+              }
+            } else {
+              candleSeriesRef.current.update({
+                time: mergedCandle.time as Time,
+                open: mergedCandle.open,
+                high: mergedCandle.high,
+                low: mergedCandle.low,
+                close: mergedCandle.close,
+                color: 'transparent',
+                borderColor: 'transparent',
+                wickColor: 'transparent',
+              });
+            }
+          }
+        }
+      } catch (e) {
+        console.error('[ChartPane] Error updating footprint bar:', e);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      unsubFp();
+    };
+  }, [symbol, timeframe, needsFootprintStream, lookupCandleByTime]);
 
   // Visible logical range synchronization listener (timestamp-aligned across panes, 0 React re-renders)
   useEffect(() => {
@@ -3828,6 +4274,8 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
             if (crosshairLock) setSyncCrosshair(null);
           }}
           className={`w-full h-full chart-pane-canvas ${
+            isHeatmapMode ? 'opacity-0 pointer-events-none' : ''
+          } ${
             activeTool !== 'cursor' ? 'drawing-tool-active' : `cursor-mode-${cursorType}`
           }`}
           data-pane-id={paneId}
@@ -3836,17 +4284,32 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
           style={{ width: '100%', height: '100%' }}
         />
 
+        {/* L2 Heatmap Canvas Renderer */}
+        {isHeatmapMode && (
+          <div className="absolute inset-0 z-20">
+            <HeatmapChartView
+              paneId={paneId}
+              symbol={symbol}
+              timezone={timezone}
+              resetSignal={heatmapResetSignal}
+              onContextMenu={handleContextMenu}
+            />
+          </div>
+        )}
+
         {/* Interactive Drawing Overlay Canvas */}
-        <DrawingCanvas
-          chart={chartInstance}
-          series={activeSeriesInstance}
-          candles={candlesData}
-          containerRef={wrapperRef}
-          paneSymbol={symbol}
-          paneId={paneId}
-          isActive={isActive}
-          isGrid={isGrid}
-        />
+        {!isHeatmapMode && (
+          <DrawingCanvas
+            chart={chartInstance}
+            series={activeSeriesInstance}
+            candles={candlesData}
+            containerRef={wrapperRef}
+            paneSymbol={symbol}
+            paneId={paneId}
+            isActive={isActive}
+            isGrid={isGrid}
+          />
+        )}
 
 
         {/* Synchronized Crosshair Vertical Line across panes (Direct DOM GPU accelerated) */}
@@ -3919,8 +4382,8 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
           </button>
         )}
 
-        {/* Main Chart and Sub-Pane Positioning Layout */}
-        {(() => {
+        {/* Main Chart and Sub-Pane Positioning Layout (hidden when L2 Heatmap owns the viewport) */}
+        {!isHeatmapMode && (() => {
           const mainVIdx = paneOrder.indexOf('main') !== -1 ? paneOrder.indexOf('main') : 0;
           const isMainMaximized = maximizedPaneIndex === mainVIdx;
           const isMainVisible = maximizedPaneIndex === null || isMainMaximized;
@@ -3999,9 +4462,9 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
               )}
 
               {/* Main Chart Top-Left OHLC HUD Legend & Active Indicators */}
-              {isMainVisible && (
+              {isMainVisible && !isHeatmapMode && (
                 <div
-                  className="absolute left-3 z-30 pointer-events-none select-none flex flex-col gap-1 max-w-[85%]"
+                  className="absolute left-3 z-30 pointer-events-none select-none flex flex-col items-start gap-1 max-w-[85%]"
                   style={{
                     top: `${mainTopOffset + 6}px`,
                   }}
@@ -4086,7 +4549,7 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
                   <React.Fragment key={ind.id}>
                     {/* Sub-pane Legend (Interactive: show/hide, settings, delete) */}
                     <div
-                      className={`absolute z-30 pointer-events-auto select-none flex flex-col gap-1 text-[11px] font-sans transition-opacity ${
+                      className={`absolute z-30 pointer-events-none select-none flex flex-col items-start gap-1 text-[11px] font-sans transition-opacity ${
                         isThisPaneCollapsing ? 'opacity-30' : 'opacity-100'
                       }`}
                       style={{
@@ -4212,7 +4675,7 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
         })()}
 
         {/* Collapsed Subpanes Full-Width Bottom Bar */}
-        {collapsedPanes.size > 0 && maximizedPaneIndex === null && (
+        {!isHeatmapMode && collapsedPanes.size > 0 && maximizedPaneIndex === null && (
           <div className="absolute left-0 right-0 bottom-[26px] z-30 flex flex-col-reverse pointer-events-auto">
             {subpaneIndicators
               .filter((ind) => collapsedPanes.has(ind.id))
@@ -4322,7 +4785,7 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
         )}
 
         {/* Separator Drag Auto-Collapse Snap Badge */}
-        {pendingCollapseIndicatorId && (
+        {!isHeatmapMode && pendingCollapseIndicatorId && (
           <div className="absolute bottom-12 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 bg-[#1e222d] border border-[#2962ff] shadow-xl shadow-[#2962ff]/30 px-3.5 py-1.5 rounded-full text-xs text-white pointer-events-none select-none animate-pulse">
             <Minus className="w-3.5 h-3.5 text-[#2962ff]" />
             <span>
@@ -4354,7 +4817,7 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
         </div>
 
         {/* Loading overlay */}
-        {isLoading && (
+        {isLoading && !isHeatmapMode && (
           <div className="absolute inset-0 bg-[#131722]/75 flex items-center justify-center z-20">
             <div className="flex items-center space-x-2 text-xs text-[#d1d4dc]">
               <div className="w-3.5 h-3.5 border-2 border-[#2962ff] border-t-transparent rounded-full animate-spin" />
@@ -4364,14 +4827,14 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
         )}
 
         {/* Error state */}
-        {error && (
+        {error && !isHeatmapMode && (
           <div className="absolute bottom-10 right-4 bg-[#f23645]/20 border border-[#f23645] text-[#f23645] px-3 py-1.5 rounded text-xs z-30">
             {error}
           </div>
         )}
 
         {/* Floating "Scroll to the most recent bar" Button & Tooltip (Alt+Shift+Right) */}
-        {showScrollToLatest && (
+        {showScrollToLatest && !isHeatmapMode && (
           <div className="absolute bottom-9 right-[78px] z-30 group select-none">
             {/* Tooltip positioned above the button with downward triangle caret */}
             <div className="absolute bottom-full right-0 mb-2 hidden group-hover:flex items-center px-2.5 py-1.5 rounded-[4px] bg-[#1e222d] text-[#d1d4dc] text-[11px] font-normal border border-[#2a2e39] shadow-2xl whitespace-nowrap pointer-events-none z-40">
@@ -4456,27 +4919,33 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
 
           <span className="text-[#2a2e39]">•</span>
 
-          {/* Scale controls */}
-          <div className="flex items-center space-x-1">
+          {/* Scale controls (disabled in L2 Heatmap mode) */}
+          <div className={`flex items-center space-x-1 ${isHeatmapMode ? 'opacity-35 pointer-events-none' : ''}`}>
             <button
+              disabled={isHeatmapMode}
               onClick={toggleLogScale}
-              className={`px-1.5 py-0.5 rounded text-[10px] font-mono transition-colors cursor-pointer ${
-                isLogScale
-                  ? 'bg-[#2962ff] text-white font-semibold'
-                  : 'hover:bg-[#1e222d] text-[#787b86] hover:text-[#d1d4dc]'
+              className={`px-1.5 py-0.5 rounded text-[10px] font-mono transition-colors ${
+                isHeatmapMode
+                  ? 'cursor-not-allowed text-[#787b86]'
+                  : isLogScale
+                  ? 'bg-[#2962ff] text-white font-semibold cursor-pointer'
+                  : 'hover:bg-[#1e222d] text-[#787b86] hover:text-[#d1d4dc] cursor-pointer'
               }`}
-              title="Toggle Logarithmic Price Scale"
+              title={isHeatmapMode ? 'Log scale disabled in Heatmap mode' : 'Toggle Logarithmic Price Scale'}
             >
               log
             </button>
             <button
+              disabled={isHeatmapMode}
               onClick={toggleAutoScale}
-              className={`px-1.5 py-0.5 rounded text-[10px] font-mono transition-colors cursor-pointer ${
-                isAutoScale
-                  ? 'bg-[#2962ff] text-white font-semibold'
-                  : 'hover:bg-[#1e222d] text-[#787b86] hover:text-[#d1d4dc]'
+              className={`px-1.5 py-0.5 rounded text-[10px] font-mono transition-colors ${
+                isHeatmapMode
+                  ? 'cursor-not-allowed text-[#787b86]'
+                  : isAutoScale
+                  ? 'bg-[#2962ff] text-white font-semibold cursor-pointer'
+                  : 'hover:bg-[#1e222d] text-[#787b86] hover:text-[#d1d4dc] cursor-pointer'
               }`}
-              title="Toggle Auto Price Scale (fit content)"
+              title={isHeatmapMode ? 'Double-click price axis to auto-fit Heatmap' : 'Toggle Auto Price Scale (fit content)'}
             >
               auto
             </button>

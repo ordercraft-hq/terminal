@@ -89,6 +89,40 @@ store.updatePaneConfig(activeId, { symbol: 'BTCUSDT' });
 current = useSyncStore.getState();
 assert(current.panes[activeId].chartType === 'candles', 'Direct pane config changes footprint to candles on L1');
 
+console.log('\n--- 6. L2 HEATMAP CHART TYPE & STORE INTEGRATION ---');
+assert(isChartTypeSupported('DATABRIDGE:ENQZ26', 'heatmap').supported === true, 'DATABRIDGE:ENQZ26 supports heatmap');
+assert(isChartTypeSupported('DATABRIDGE:ENQZ26', 'heatmap').supported === true, 'DATABRIDGE:ENQZ26 supports heatmap');
+assert(isChartTypeSupported('BINANCE:BTCUSDT', 'heatmap').supported === false, 'BINANCE:BTCUSDT does not support heatmap');
+assert(getFallbackChartType('BINANCE:BTCUSDT', 'heatmap') === 'candles', 'Fallback switches heatmap to candles on L1');
+
+store.setSymbol('DATABRIDGE:ENQZ26');
+store.setChartType('bars');
+store.toggleHeatmapMode();
+current = useSyncStore.getState();
+assert(current.chartType === 'heatmap', 'toggleHeatmapMode activates heatmap on L2 symbol');
+assert(
+  current.panes[current.activePaneId || 'pane-1'].prevNonHeatmapChartType === 'bars',
+  'Previous non-heatmap chartType preserved'
+);
+
+// Timeframe change is ignored while active pane is heatmap
+const tfBefore = current.timeframe;
+const nextTf = tfBefore === '15m' ? '1h' : '15m';
+store.setTimeframe(nextTf);
+current = useSyncStore.getState();
+assert(current.timeframe === tfBefore, 'Candle timeframe changes disabled while heatmap is active');
+
+// Toggling off restores previous chartType ('bars')
+store.toggleHeatmapMode();
+current = useSyncStore.getState();
+assert(current.chartType === 'bars', 'toggleHeatmapMode restores previous non-heatmap chartType');
+
+// Switching to L1 falls back cleanly if heatmap was active
+store.toggleHeatmapMode();
+store.setSymbol('BINANCE:BTCUSDT');
+current = useSyncStore.getState();
+assert(current.chartType === 'candles', 'Switching to L1 auto-falls back from heatmap to candles');
+
 console.log('\n========================================');
 console.log(`TOTAL TESTS: ${totalTests}`);
 console.log(`PASSED: ${passedTests}`);

@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Radio,
   CheckCircle2,
+  AlertCircle,
   RefreshCw,
   Key,
   BookOpen,
@@ -95,9 +96,13 @@ export const ProvidersPanel: React.FC = () => {
 
   const [testingPing, setTestingPing] = useState(false);
   const [selectedIntegration, setSelectedIntegration] = useState<IntegrationInfo | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
-  // Configure Form State (3 fields: accountId, apiKey, apiSecret)
+  // Configure Form State
   const [accountId, setAccountId] = useState('');
+  const [endpointUrl, setEndpointUrl] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [apiSecret, setApiSecret] = useState('');
   const [showApiKey, setShowApiKey] = useState(false);
@@ -105,13 +110,45 @@ export const ProvidersPanel: React.FC = () => {
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
+  const defaultEndpointForProvider = (id: string): string => {
+    switch (id) {
+      case 'DATABRIDGE':
+        return 'http://127.0.0.1:8088';
+      case 'BINANCE':
+        return 'https://api.binance.com';
+      case 'BYBIT':
+        return 'https://api.bybit.com';
+      case 'COINBASE':
+        return 'https://api.exchange.coinbase.com';
+      default:
+        return '';
+    }
+  };
+
+  const defaultEnvironmentForProvider = (id: string): string => {
+    switch (id) {
+      case 'OANDA':
+        return 'practice';
+      case 'DATABRIDGE':
+        return 'live';
+      case 'BINANCE':
+        return 'global';
+      case 'BYBIT':
+      case 'COINBASE':
+        return 'live';
+      default:
+        return '';
+    }
+  };
+
   const openConfigure = (integ: IntegrationInfo) => {
     if (integ.status === 'coming_soon') return;
     setSelectedIntegration(integ);
     setAccountId(integ.accountId || '');
+    setEndpointUrl(integ.endpointUrl || defaultEndpointForProvider(integ.id));
     setApiKey(integ.maskedApiKey || '');
-    setApiSecret(integ.savedSecret || (integ.id === 'OANDA' ? 'practice' : ''));
-    setShowApiKey(Boolean(integ.maskedApiKey));
+    setApiSecret(integ.savedSecret || defaultEnvironmentForProvider(integ.id));
+    setShowApiKey(false);
     setShowApiSecret(false);
     setSaveError(null);
   };
@@ -119,6 +156,7 @@ export const ProvidersPanel: React.FC = () => {
   const closeConfigure = () => {
     setSelectedIntegration(null);
     setAccountId('');
+    setEndpointUrl('');
     setApiKey('');
     setApiSecret('');
     setShowApiKey(false);
@@ -163,8 +201,9 @@ export const ProvidersPanel: React.FC = () => {
   const handleSaveCredential = async () => {
     if (!selectedIntegration) return;
 
+    const requiresKey = ['ALPACA', 'OANDA'].includes(selectedIntegration.id);
     const hasStoredKey = Boolean(selectedIntegration.hasKey || selectedIntegration.maskedApiKey);
-    if (!apiKey.trim() && !hasStoredKey && selectedIntegration.id !== 'IBKR') {
+    if (requiresKey && !apiKey.trim() && !hasStoredKey) {
       setSaveError('API Key / Token is required');
       return;
     }
@@ -183,6 +222,7 @@ export const ProvidersPanel: React.FC = () => {
         accountId: accountId.trim(),
         apiKey: apiKey.trim(),
         apiSecret: apiSecret.trim(),
+        endpointUrl: endpointUrl.trim() || undefined,
       });
 
       await fetchProviders(true, abortControllerRef.current?.signal);
@@ -196,11 +236,17 @@ export const ProvidersPanel: React.FC = () => {
   };
 
   const handleDisconnect = async (providerId: string) => {
+    setDeletingId(providerId);
+    setActionError(null);
     try {
       await transport.disconnectProvider(providerId);
+      setConfirmDeleteId(null);
       await fetchProviders(true, abortControllerRef.current?.signal);
-    } catch (err) {
-      console.error('Failed to disconnect provider:', err);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Failed to remove provider';
+      setActionError(message);
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -273,21 +319,35 @@ export const ProvidersPanel: React.FC = () => {
             </span>
           </div>
 
+          {actionError && (
+            <div className="px-2.5 py-1.5 rounded bg-[#f23645]/10 border border-[#f23645]/30 text-[#f23645] text-[11px]">
+              {actionError}
+            </div>
+          )}
+
           <div className="space-y-2">
             {providers.map((p) => {
-              const isConfigurable = p.id === 'ALPACA' || p.id === 'OANDA';
+              const canEdit = p.editable !== false;
+              const canDelete = p.deletable !== false;
+              const isConfirmingDelete = confirmDeleteId === p.id;
+              const isDeleting = deletingId === p.id;
+              const hasError = p.status === 'error' || Boolean(p.authError);
               return (
                 <div
                   key={p.id}
                   className="p-3 bg-[#181b27] border border-[#2a2e39] rounded-lg flex flex-col space-y-2"
                 >
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center space-x-2">
-                      <CheckCircle2 size={15} className="text-[#089981]" />
-                      <span className="font-bold text-white text-xs">{p.name}</span>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center space-x-2 min-w-0">
+                      {hasError ? (
+                        <AlertCircle size={15} className="text-[#f23645] shrink-0" />
+                      ) : (
+                        <CheckCircle2 size={15} className="text-[#089981] shrink-0" />
+                      )}
+                      <span className="font-bold text-white text-xs truncate">{p.name}</span>
                     </div>
 
-                    <div className="flex items-center space-x-1.5">
+                    <div className="flex items-center space-x-1.5 shrink-0">
                       {p.dataTier === 'L2' || p.id === 'DATABRIDGE' ? (
                         <span
                           className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-[#7b2cbf]/25 text-[#d8b4fe] border border-[#7b2cbf]/50 flex items-center space-x-1"
@@ -309,45 +369,81 @@ export const ProvidersPanel: React.FC = () => {
                           {p.latencyMs} ms
                         </span>
                       )}
-                      {isConfigurable && (
-                        <>
+                      {canEdit && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openConfigure({
+                              id: p.id,
+                              name: p.name,
+                              category: p.type,
+                              authType: p.hasKey ? 'Configured' : 'Endpoint & Optional Token',
+                              status: 'connected',
+                              dataTier: p.dataTier,
+                              docUrl: p.docUrl,
+                              accountId: p.accountId,
+                              endpointUrl: p.endpointUrl,
+                              maskedApiKey: p.maskedApiKey,
+                              hasKey: p.hasKey,
+                              hasSecret: p.hasSecret,
+                              savedSecret: p.savedSecret,
+                            })
+                          }
+                          title={`Edit ${p.name} configuration`}
+                          aria-label={`Edit ${p.name}`}
+                          className="p-1 rounded text-[#787b86] hover:text-white hover:bg-[#2a2e39] transition-colors cursor-pointer"
+                        >
+                          <Settings size={13} />
+                        </button>
+                      )}
+                      {canDelete && (
+                        isConfirmingDelete ? (
+                          <div className="flex items-center space-x-1">
+                            <button
+                              type="button"
+                              onClick={() => handleDisconnect(p.id)}
+                              disabled={isDeleting}
+                              title={`Confirm remove ${p.name}`}
+                              className="px-1.5 py-0.5 rounded bg-[#f23645]/20 hover:bg-[#f23645] text-[#f23645] hover:text-white border border-[#f23645]/40 text-[10px] font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                            >
+                              {isDeleting ? '...' : 'Remove'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(null)}
+                              disabled={isDeleting}
+                              title="Cancel removal"
+                              className="px-1 py-0.5 rounded text-[#787b86] hover:text-white hover:bg-[#2a2e39] text-[10px] transition-colors cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
                           <button
-                            onClick={() =>
-                              openConfigure({
-                                id: p.id,
-                                name: p.name,
-                                category: p.type,
-                                authType: 'Configured',
-                                status: 'connected',
-                                docUrl: p.docUrl,
-                                accountId: p.accountId,
-                                maskedApiKey: p.maskedApiKey,
-                                hasKey: p.hasKey,
-                                hasSecret: p.hasSecret,
-                                savedSecret: p.savedSecret,
-                              })
-                            }
-                            title="Edit provider configuration"
-                            className="p-1 rounded text-[#787b86] hover:text-white hover:bg-[#2a2e39] transition-colors cursor-pointer"
-                          >
-                            <Settings size={12} />
-                          </button>
-                          <button
-                            onClick={() => handleDisconnect(p.id)}
-                            title="Disconnect provider"
+                            type="button"
+                            onClick={() => setConfirmDeleteId(p.id)}
+                            title={`Delete / disconnect ${p.name}`}
+                            aria-label={`Delete ${p.name}`}
                             className="p-1 rounded text-[#787b86] hover:text-[#f23645] hover:bg-[#2a2e39] transition-colors cursor-pointer"
                           >
-                            <Trash2 size={12} />
+                            <Trash2 size={13} />
                           </button>
-                        </>
+                        )
                       )}
                     </div>
                   </div>
 
                   <div className="flex items-center justify-between text-[11px] text-[#787b86]">
                     <span className="capitalize">{p.type.replace('_', ' ')}</span>
-                    <span className="text-[#089981] font-medium capitalize">{p.status}</span>
+                    <span className={`${hasError ? 'text-[#f23645]' : 'text-[#089981]'} font-medium capitalize`}>
+                      {p.status}
+                    </span>
                   </div>
+                  {p.authError && (
+                    <div className="text-[11px] text-[#f23645] bg-[#f23645]/10 border border-[#f23645]/30 rounded px-2 py-1 break-words">
+                      {p.authError}
+                    </div>
+                  )}
 
                   {p.supportedIntervals && (
                     <div className="flex flex-wrap gap-1 pt-1">
@@ -386,6 +482,11 @@ export const ProvidersPanel: React.FC = () => {
                       <span className="font-semibold text-white text-[11px] truncate">
                         {integ.name}
                       </span>
+                      {(integ.dataTier === 'L2' || integ.id === 'DATABRIDGE') && (
+                        <span className="text-[9px] text-[#d8b4fe] bg-[#7b2cbf]/25 border border-[#7b2cbf]/50 px-1.5 py-0.5 rounded font-bold shrink-0">
+                          L2
+                        </span>
+                      )}
                       {isComingSoon && (
                         <span className="text-[9px] text-[#e0a82e] bg-[#e0a82e]/15 px-1.5 py-0.5 rounded font-mono font-medium">
                           Coming Soon
@@ -434,7 +535,7 @@ export const ProvidersPanel: React.FC = () => {
                       Configure {selectedIntegration.name}
                     </h3>
                     <p className="text-[10px] text-[#787b86]">
-                      {selectedIntegration.category} · {selectedIntegration.authType}
+                      {selectedIntegration.id.toLowerCase()} · {selectedIntegration.status === 'connected' ? 'Configured' : selectedIntegration.authType}
                     </p>
                   </div>
                 </div>
@@ -446,8 +547,29 @@ export const ProvidersPanel: React.FC = () => {
                 </button>
               </div>
 
-              {/* 3 Input Fields */}
+              {/* Form Fields */}
               <div className="space-y-3 text-xs">
+                {(selectedIntegration.id === 'DATABRIDGE' ||
+                  selectedIntegration.id === 'BINANCE' ||
+                  selectedIntegration.id === 'BYBIT' ||
+                  selectedIntegration.id === 'COINBASE') && (
+                  <div>
+                    <div className="flex items-center justify-between">
+                      <label className="text-[10px] text-[#787b86] font-semibold uppercase tracking-wider">
+                        Endpoint URL
+                      </label>
+                      <span className="text-[9px] text-[#787b86]">HTTP / HTTPS</span>
+                    </div>
+                    <input
+                      type="text"
+                      value={endpointUrl}
+                      onChange={(e) => setEndpointUrl(e.target.value)}
+                      placeholder={defaultEndpointForProvider(selectedIntegration.id)}
+                      className="w-full mt-1 bg-[#131722] border border-[#2a2e39] rounded px-3 py-2 text-white outline-none focus:border-[#2962ff] font-mono text-xs placeholder:text-[#4f5666] transition-colors"
+                    />
+                  </div>
+                )}
+
                 {/* Field 1: Account ID */}
                 <div>
                   <div className="flex items-center justify-between">
@@ -482,14 +604,18 @@ export const ProvidersPanel: React.FC = () => {
                       <label className="text-[10px] text-[#787b86] font-semibold uppercase tracking-wider">
                         API Key / Token
                       </label>
-                      {selectedIntegration.maskedApiKey && (
+                      {(selectedIntegration.maskedApiKey || selectedIntegration.hasKey) && (
                         <span className="text-[9px] text-[#089981] bg-[#089981]/15 px-1.5 py-0.5 rounded font-mono font-medium flex items-center space-x-1">
                           <ShieldCheck size={10} />
                           <span>Configured</span>
                         </span>
                       )}
                     </div>
-                    <span className="text-[9px] text-[#f23645]">Required</span>
+                    {selectedIntegration.id === 'ALPACA' || selectedIntegration.id === 'OANDA' ? (
+                      <span className="text-[9px] text-[#f23645]">Required</span>
+                    ) : (
+                      <span className="text-[9px] text-[#787b86]">Optional</span>
+                    )}
                   </div>
                   <div className="relative mt-1">
                     <input
@@ -501,11 +627,13 @@ export const ProvidersPanel: React.FC = () => {
                           ? 'Enter 64-char Personal Access Token...'
                           : selectedIntegration.id === 'ALPACA'
                           ? 'Enter API Key ID (starts with PK... for paper)...'
+                          : selectedIntegration.id === 'DATABRIDGE'
+                          ? 'Enter optional DataBridge Bearer token...'
                           : selectedIntegration.id === 'TWELVEDATA'
                           ? 'Enter Twelve Data API Key...'
                           : selectedIntegration.id === 'IBKR'
                           ? 'Enter Gateway Host/Port (e.g. 127.0.0.1:7497)...'
-                          : 'Enter API Key...'
+                          : 'Enter optional API Key...'
                       }
                       className="w-full bg-[#131722] border border-[#2a2e39] rounded px-3 py-2 pr-9 text-white outline-none focus:border-[#2962ff] font-mono text-xs placeholder:text-[#4f5666] transition-colors"
                     />
@@ -525,14 +653,14 @@ export const ProvidersPanel: React.FC = () => {
                   )}
                 </div>
 
-                {/* Field 3: Secret */}
+                {/* Field 3: Secret / Environment */}
                 <div>
                   <div className="flex items-center justify-between">
                     <div className="flex items-center space-x-1.5">
                       <label className="text-[10px] text-[#787b86] font-semibold uppercase tracking-wider">
-                        {selectedIntegration.id === 'OANDA' ? 'Environment' : 'Secret'}
+                        {selectedIntegration.id === 'ALPACA' ? 'Secret' : 'Environment'}
                       </label>
-                      {selectedIntegration.hasSecret && selectedIntegration.id !== 'OANDA' && (
+                      {selectedIntegration.hasSecret && selectedIntegration.id === 'ALPACA' && (
                         <span className="text-[9px] text-[#089981] bg-[#089981]/15 px-1.5 py-0.5 rounded font-mono font-medium flex items-center space-x-1">
                           <ShieldCheck size={10} />
                           <span>Encrypted</span>
@@ -546,7 +674,11 @@ export const ProvidersPanel: React.FC = () => {
                           : 'Required'
                         : selectedIntegration.id === 'OANDA'
                         ? 'practice or live'
-                        : 'Optional / Environment'}
+                        : selectedIntegration.id === 'DATABRIDGE'
+                        ? 'live or delayed'
+                        : selectedIntegration.id === 'BINANCE'
+                        ? 'global or us'
+                        : 'live or testnet'}
                     </span>
                   </div>
                   <div className="relative mt-1">
@@ -561,9 +693,13 @@ export const ProvidersPanel: React.FC = () => {
                             : 'Enter Alpaca Secret Key (40-char token)...'
                           : selectedIntegration.id === 'OANDA'
                           ? 'practice or live (default: practice)'
+                          : selectedIntegration.id === 'DATABRIDGE'
+                          ? 'live or delayed (default: live)'
+                          : selectedIntegration.id === 'BINANCE'
+                          ? 'global or us (default: global)'
                           : selectedIntegration.id === 'IBKR'
                           ? 'Enter Client ID (default: 1)'
-                          : 'Enter API Secret...'
+                          : 'live or testnet'
                       }
                       className="w-full bg-[#131722] border border-[#2a2e39] rounded px-3 py-2 pr-9 text-white outline-none focus:border-[#2962ff] font-mono text-xs placeholder:text-[#4f5666] transition-colors"
                     />

@@ -4,7 +4,7 @@
   <p><strong>High-Performance Open-Source Orderflow, Footprint &amp; Quantitative Charting Workstation</strong></p>
 
   <p>
-    <a href="https://github.com/ordercraft-hq/terminal/releases"><img src="https://img.shields.io/badge/release-v0.3.0-089981" alt="Release v0.3.0"></a>
+    <a href="https://github.com/ordercraft-hq/terminal/releases"><img src="https://img.shields.io/badge/release-v0.4.0-089981" alt="Release v0.4.0"></a>
     <a href="https://golang.org"><img src="https://img.shields.io/badge/go-1.26+-00ADD8?logo=go&amp;logoColor=white" alt="Go Version"></a>
     <a href="https://www.typescriptlang.org/"><img src="https://img.shields.io/badge/typescript-6.x-3178C6?logo=typescript&amp;logoColor=white" alt="TypeScript"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
@@ -14,7 +14,7 @@
 
 ---
 
-![OrderCraft v0.3.0 — Multi-Pane Level 2 Footprint & Per-Bar Volume Profile](docs/assets/orderflow-footprint.jpg)
+![OrderCraft Terminal — Multi-Pane Level 2 Footprint & Per-Bar Volume Profile](docs/assets/orderflow-footprint.jpg)
 
 ## What is OrderCraft?
 
@@ -24,7 +24,16 @@ Designed for active futures/crypto orderflow traders, discretionary chartists, a
 
 ---
 
-## What's New in `v0.3.0` — Level 2 Orderflow & Footprint Suite
+## What's New in `v0.4.0` — L2 Depth Heatmap, Orderflow Primitives & Range Bars
+
+- **Level 2 Depth Heatmap (`HeatmapChartView` & `HeatmapPanel`):** Real-time resting liquidity depth visualization directly on canvas with customizable color themes (`Obsidian`, `Thermal`, `Emerald`, `Classic`), contrast controls, and automatic depth frame backfill across timeframe/symbol switches.
+- **Orderflow & Structural Primitives Suite:** Built-in HiDPI canvas overlays for **Big Trades** (`BigTradesPrimitive`), **Footprint Imbalance** zones (`FootprintImbalanceChartPrimitive`), **FVG / Inverse FVG** (`FvgIfvgPrimitive`), **ICT Killzones & Pivots** (`KzpPrimitive`), **ETH/RTH Session Volume Profile & VWAP** (`VpVwapLevelsPrimitive`), and **Cumulative Volume Delta (CVD)** OHLC bars (`cvdBars`).
+- **Range Bars (`<N>R`) & Session Bucketing:** Native tick-range bar engine (`internal/datafeed/range.go`), CME session boundary bucketing (`SessionBucketTime`), and live market-hours schedule detection (`marketHours.ts`).
+- **Provider Edit & Delete Controls:** Full lifecycle UI (`ProvidersPanel`) and `/api/providers/configure` support to edit endpoints, switch environments (`live`/`delayed`, `global`/`us`), update masked tokens, and disconnect/delete any configured provider.
+- **Mid-Bar OHLC & Live Sync Fix:** Authoritative `L2CandleSyncer` / `DeltaAggregator.SyncCandle` seeding paired with non-destructive `liveCandleMerge` stops candle `Open`/OHLC twitching across mid-bar timeframe switches.
+
+<details>
+<summary>Previous Release Highlights (<code>v0.3.0</code> — Level 2 Orderflow &amp; Footprint Suite)</summary>
 
 - **Level 2 Market Data Bridge (`DataBridge`):** Native `L2DataProvider` streaming live tick-by-tick `TickData`, `OrderBookDepth`, `DeltaBar`, and price-level `FootprintBar` clusters (`BRIDGE_HTTP_URL` / `DATABRIDGE_URL`) with server-side aggregation and symbol alias support.
 - **Bid × Ask & Delta Footprint Charts (`FootprintPrimitive`):** HiDPI canvas cluster candles featuring automatic Point of Control (**POC**) gold highlights, **Bid × Ask** or **Delta** cell coloring, smart cluster-to-candle conversion when zoomed out, and **4 display modes** (`Footprint only`, `Vol Profile only`, `Both`, `No candle`).
@@ -34,13 +43,15 @@ Designed for active futures/crypto orderflow traders, discretionary chartists, a
 - **Multi-Pane Sync & Server Time Precision:** Per-pane independent or linked symbols/timeframes/orderflow profiles (`1x1`, `2V`, `2H`, `3-split`, `4-grid`), `/api/time` clock synchronization, bar-close countdowns, and automatic chart-type fallback for L1-only feeds.
 - **Security Hardening:** AES-256-GCM local credential encryption with strict OS keyfile ACLs, SSRF/DNS-rebinding-safe outbound HTTP transport, bounded Starlark script execution, and fail-closed token authentication for non-loopback hosts.
 
+</details>
+
 ---
 
 ## Core Capabilities
 
 | Capability | Highlights |
 |---|---|
-| **Level 2 Orderflow & Footprint (`v0.3.0`)** | Right-docked **Orderflow & Footprint [L2 Suite]** inspector with `General`, `Imbalances`, `Stats`, and `Vol Profile` tabs; diagonal/stacked imbalance rule builder; per-bar POC, Value Area, and delta histograms. |
+| **L2 Orderflow, Heatmap & Footprint (`v0.4.0`)** | **Depth Heatmap** resting liquidity view, **Orderflow & Footprint [L2 Suite]** (`General`, `Imbalances`, `Stats`, `Vol Profile`), Range Bars (`<N>R`), Big Trades, FVG/iFVG, Session VP/VWAP, Killzones, and CVD OHLC bars. |
 | **500+ Streaming Indicators (`v0.2.0`)** | Pure-Go **Wazero** WebAssembly runtime offloading all time-series math off the UI thread, including full Volume Suite (`VWAP`, `OBV`, `ADL`, `FRVP`, `Anchored VWAP`), slope-colored trends, volatility bands, oscillators, and orderflow delta. |
 | **OrderScript Studio (Beta)** | Docked Monaco Editor drawer for custom indicators in Starlark/Python syntax with instant AST validation, bounded step limits, capability-gated HTTP permissions, and `plot.line` / `plot.histogram` / `plot.band` outputs. |
 | **Coordinate-Invariant Drawings** | 20+ interactive drawing tools persisted strictly in logical `(time, price)` coordinates (`ISeriesPrimitive`), plus semi-transparent `BandFillPrimitive` ribbons, `AnchoredVWAP`, and `FixedRangeVolumeProfile`. |
@@ -121,7 +132,8 @@ github.com/ordercraft-hq/terminal/
 ├── main.go                     # Single binary entry point + //go:embed frontend/dist
 ├── internal/
 │   ├── datafeed/               # Unified market data coordinator, delta aggregator & synthetic spreads
-│   │   ├── aggregator.go       # High-frequency TickData -> DeltaBar & FootprintBar aggregation
+│   │   ├── aggregator.go       # High-frequency TickData -> DeltaBar & FootprintBar + CME session aggregation
+│   │   ├── range.go            # Price-range (<N>R) bar parsing and tick aggregation engine
 │   │   ├── coordinator.go      # Multi-provider L1/L2 subscription router & LRU candle cache
 │   │   ├── httpclient.go       # SSRF-safe HTTP client for outbound provider requests
 │   │   └── providers/          # DataBridge (L2), Binance, Bybit, Coinbase, Alpaca, OANDA adapters
@@ -134,9 +146,9 @@ github.com/ordercraft-hq/terminal/
 │   └── calendar/ news/ screener/ watchlist/  # Supporting market analysis services
 ├── frontend/
 │   └── src/
-│       ├── components/         # ChartPane, OrderflowPanel, WorkspaceGrid, RightSidebar, BottomDrawer
+│       ├── components/         # ChartPane, HeatmapChartView, OrderflowPanel, ProvidersPanel, RightSidebar
 │       ├── drawings/           # Coordinate-invariant ISeriesPrimitive tools, FRVP & Anchored VWAP
-│       ├── indicators/         # UniversalIndicatorConnector, FootprintPrimitive, BandFillPrimitive
+│       ├── indicators/         # Footprint, Heatmap, BigTrades, FVG/iFVG, KZP, VP/VWAP, CVD primitives
 │       ├── store/              # Zustand multi-pane workspace & sync state
 │       └── transport/          # REST/WebSocket client & desktop runtime abstraction
 └── docs/                       # Architecture diagrams, assets & provider setup documentation

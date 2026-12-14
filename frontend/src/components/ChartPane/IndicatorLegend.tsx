@@ -1,10 +1,17 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState, useEffect } from 'react';
 import { useSyncStore, createDefaultVolumeIndicator } from '../../store/syncStore';
 import type { IndicatorInstance, IndicatorCategory } from '../../indicators/types';
 import { INDICATOR_REGISTRY } from '../../indicators/registry';
 import { normalizeIndicatorId } from '../../indicators/migration';
-import { isVolumeIndicatorType } from '../../indicators/UniversalIndicatorConnector';
-import { Eye, EyeOff, Settings, X } from 'lucide-react';
+import {
+  isVolumeIndicatorType,
+  isKzpIndicator,
+  isFootprintImbalanceChartIndicator,
+  isFvgIfvgIndicator,
+  isBigTradesIndicator,
+  isVpVwapLevelsIndicator,
+} from '../../indicators/UniversalIndicatorConnector';
+import { Eye, EyeOff, Settings, X, ChevronDown, ChevronUp } from 'lucide-react';
 import { isLightColor } from '../../utils/colorUtils';
 
 interface IndicatorLegendItemProps {
@@ -54,7 +61,33 @@ export const IndicatorLegendItem: React.FC<IndicatorLegendItemProps> = ({
       : precision;
 
   const paramsSummary =
-    isVolumeIndicatorType(ind.type)
+    isKzpIndicator(ind.type)
+      ? [
+          ind.inputs?.useKz1 !== false ? String(ind.inputs?.kz1Title || 'ASIA') : '',
+          ind.inputs?.useKz2 !== false ? String(ind.inputs?.kz2Title || 'LNDN') : '',
+          ind.inputs?.useKz3 !== false ? String(ind.inputs?.kz3Title || 'NYAM') : '',
+          ind.inputs?.useKz4 === true ? String(ind.inputs?.kz4Title || 'NYL') : '',
+          ind.inputs?.useKz5 === true ? String(ind.inputs?.kz5Title || 'NYPM') : '',
+          ind.inputs?.useKz6 === true ? String(ind.inputs?.kz6Title || 'RTH') : '',
+        ]
+          .filter(Boolean)
+          .join(' ')
+      : isFootprintImbalanceChartIndicator(ind.type)
+      ? `${ind.inputs?.ratio1 ?? 6}x · min${ind.inputs?.minImbalanceVol ?? 2} · stk${ind.inputs?.minStackCount ?? 2}`
+    : isFvgIfvgIndicator(ind.type)
+      ? `${ind.inputs?.showLastFvgs ?? 1} FVG${ind.inputs?.orderflowConfluence === true ? ' · OF' : ''} · $${ind.inputs?.riskAmount ?? 250}`
+      : isBigTradesIndicator(ind.type)
+      ? `>=${ind.inputs?.minTradeSize ?? 25}${ind.inputs?.aggregatePeriodEnabled !== false ? ` · ${ind.inputs?.aggregatePeriodMs ?? 10}ms` : ''}`
+      : isVpVwapLevelsIndicator(ind.type)
+      ? [
+          String(ind.inputs?.htfResolution || '15m'),
+          ind.inputs?.showTodayEth !== false ? 'tETH' : '',
+          ind.inputs?.showTodayRth !== false ? 'tRTH' : '',
+          ind.inputs?.showPrevRth !== false ? 'yRTH' : '',
+        ]
+          .filter(Boolean)
+          .join(' · ')
+      : isVolumeIndicatorType(ind.type)
       ? ind.styles?.ma?.visible
         ? String(ind.inputs?.maLength || 20)
         : ''
@@ -105,7 +138,7 @@ export const IndicatorLegendItem: React.FC<IndicatorLegendItemProps> = ({
   return (
     <div
       key={ind.id}
-      className={`group flex items-center gap-1.5 px-2 py-0.5 rounded transition-all w-fit text-[11px] font-sans ${
+      className={`group pointer-events-auto flex items-center gap-1.5 px-2 py-0.5 rounded transition-all w-fit text-[11px] font-sans ${
         isLightCanvas ? 'hover:bg-black/5' : 'hover:bg-white/10'
       }`}
       style={{
@@ -246,6 +279,54 @@ export const IndicatorLegend: React.FC<IndicatorLegendProps> = ({
   precision,
 }) => {
   const indicatorsMap = useSyncStore((s) => s.indicators);
+  const chartSettings = useSyncStore((s) => s.panes[paneId]?.settings || s.chartSettings);
+  const updatePaneSettings = useSyncStore((s) => s.updatePaneSettings);
+
+  const hideInDropdown = category === 'overlay' && chartSettings?.statusHideIndicatorsDropdown === true;
+  const [dropdownOpen, setDropdownOpen] = useState(false);
+
+  useEffect(() => {
+    if (!hideInDropdown) {
+      setDropdownOpen(false);
+    }
+  }, [hideInDropdown]);
+
+  const isLightCanvas = useMemo(() => {
+    return isLightColor(chartSettings?.canvasBgColor || '#131722');
+  }, [chartSettings?.canvasBgColor]);
+
+  const textColor = useMemo(() => {
+    if (isLightCanvas) {
+      return isLightColor(chartSettings?.scalesTextColor) ? '#131722' : (chartSettings?.scalesTextColor || '#131722');
+    }
+    return !isLightColor(chartSettings?.scalesTextColor) && chartSettings?.scalesTextColor === '#131722'
+      ? '#f0f3fa'
+      : (chartSettings?.scalesTextColor || '#f0f3fa');
+  }, [isLightCanvas, chartSettings?.scalesTextColor]);
+
+  const showBg = chartSettings?.statusShowIndicatorBackground !== false;
+  const rawBgOpacity = (chartSettings?.statusIndicatorBgOpacity ?? 50) / 100;
+  const bgOpacity = Math.max(0, Math.min(1, rawBgOpacity));
+
+  const pillBgStyle = useMemo(() => {
+    if (!showBg || bgOpacity <= 0) {
+      return {
+        backgroundColor: isLightCanvas ? 'rgba(255, 255, 255, 0.7)' : 'rgba(20, 24, 35, 0.7)',
+        border: isLightCanvas ? '1px solid rgba(0, 0, 0, 0.1)' : '1px solid rgba(255, 255, 255, 0.12)',
+      };
+    }
+    if (isLightCanvas) {
+      return {
+        backgroundColor: `rgba(255, 255, 255, ${bgOpacity})`,
+        border: `1px solid rgba(0, 0, 0, ${Math.min(0.12, bgOpacity * 0.16)})`,
+      };
+    }
+    return {
+      backgroundColor: `rgba(20, 24, 35, ${bgOpacity})`,
+      border: `1px solid rgba(255, 255, 255, ${Math.min(0.15, bgOpacity * 0.2)})`,
+    };
+  }, [showBg, bgOpacity, isLightCanvas]);
+
   const allIndicators = indicatorsMap[paneId] !== undefined
     ? indicatorsMap[paneId]
     : [createDefaultVolumeIndicator(paneId)];
@@ -260,8 +341,48 @@ export const IndicatorLegend: React.FC<IndicatorLegendProps> = ({
 
   const activeValues = values || latestValues || {};
 
+  if (hideInDropdown) {
+    return (
+      <div className="flex flex-col items-start gap-1 text-[11px] font-sans select-none w-fit pointer-events-none">
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            setDropdownOpen((prev) => !prev);
+          }}
+          className={`pointer-events-auto flex items-center gap-1 px-2 py-0.5 rounded transition-colors cursor-pointer ${
+            isLightCanvas ? 'hover:bg-black/5' : 'hover:bg-white/10'
+          }`}
+          style={{
+            color: textColor,
+            fontSize: `${chartSettings?.scalesTextSize || 11}px`,
+            ...pillBgStyle,
+          }}
+          title={dropdownOpen ? 'Hide indicators list' : `Show indicators (${indicators.length})`}
+        >
+          <span className="font-mono font-semibold text-[10px] opacity-85">{indicators.length}</span>
+          {dropdownOpen ? <ChevronUp className="w-3.5 h-3.5 opacity-80" /> : <ChevronDown className="w-3.5 h-3.5 opacity-80" />}
+        </button>
+
+        {dropdownOpen && (
+          <div className="flex flex-col items-start gap-1 w-fit pointer-events-none">
+            {indicators.map((ind) => (
+              <IndicatorLegendItem
+                key={ind.id}
+                paneId={paneId}
+                indicator={ind}
+                values={activeValues[ind.id] || {}}
+                precision={precision}
+              />
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
-    <div className="flex flex-col gap-1 text-[11px] font-sans select-none pointer-events-auto">
+    <div className="group/legend flex flex-col items-start gap-1 text-[11px] font-sans select-none w-fit pointer-events-none">
       {indicators.map((ind) => (
         <IndicatorLegendItem
           key={ind.id}
@@ -271,6 +392,25 @@ export const IndicatorLegend: React.FC<IndicatorLegendProps> = ({
           precision={precision}
         />
       ))}
+      {category === 'overlay' && indicators.length > 0 && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            updatePaneSettings(paneId, { statusHideIndicatorsDropdown: true }, true);
+          }}
+          className={`pointer-events-auto opacity-0 group-hover/legend:opacity-100 flex items-center gap-1 px-1.5 py-0.5 rounded transition-opacity cursor-pointer ${
+            isLightCanvas ? 'hover:bg-black/5' : 'hover:bg-white/10'
+          }`}
+          style={{
+            color: textColor,
+            ...pillBgStyle,
+          }}
+          title="Collapse indicators into dropdown"
+        >
+          <ChevronUp className="w-3.5 h-3.5 opacity-80" />
+        </button>
+      )}
     </div>
   );
 };

@@ -145,12 +145,89 @@ export function getProviderDisplayName(provider: string): string {
   }
 }
 
+export const L2_CAPABLE_PROVIDERS = new Set<string>([
+  'DATABRIDGE',
+  'BRIDGE',
+  'L2FEED',
+]);
+
+export function parseRangeTimeframe(tf: string): number | null {
+  if (!tf) return null;
+  const match = tf.trim().match(/^(\d+)\s*r$/i);
+  if (!match) return null;
+  const num = parseInt(match[1], 10);
+  if (!Number.isFinite(num) || num <= 0 || num > 100000) return null;
+  return num;
+}
+
+export function isRangeTimeframe(tf: string): boolean {
+  return parseRangeTimeframe(tf) !== null;
+}
+
+export function normalizeRangeTimeframe(tf: string): string {
+  const num = parseRangeTimeframe(tf);
+  return num !== null ? `${num}R` : tf.trim();
+}
+
+/**
+ * Computes the minimum number of ticks price must move from `close` to reach
+ * either the upper (`low + N * tickSize`) or lower (`high - N * tickSize`) Range boundary.
+ */
+export function computeRangeRemainingTicks(
+  candle: { high: number; low: number; close: number },
+  rangeTicks: number,
+  tickSize: number
+): number | null {
+  if (
+    !candle ||
+    !Number.isFinite(candle.high) ||
+    !Number.isFinite(candle.low) ||
+    !Number.isFinite(candle.close) ||
+    !Number.isFinite(rangeTicks) ||
+    rangeTicks <= 0 ||
+    !Number.isFinite(tickSize) ||
+    tickSize <= 0
+  ) {
+    return null;
+  }
+  const rangeSpan = rangeTicks * tickSize;
+  const upRem = Math.max(0, Math.round((candle.low + rangeSpan - candle.close) / tickSize));
+  const downRem = Math.max(0, Math.round((candle.close - (candle.high - rangeSpan)) / tickSize));
+  return Math.min(rangeTicks, Math.min(upRem, downRem));
+}
+
+export function formatRangeBarCountdown(
+  candle: { high: number; low: number; close: number },
+  rangeTicks: number,
+  tickSize: number
+): string {
+  const rem = computeRangeRemainingTicks(candle, rangeTicks, tickSize);
+  return rem !== null ? `${rem}T` : '';
+}
+
+export function isL2ProviderKey(provider: string): boolean {
+  return L2_CAPABLE_PROVIDERS.has(provider.toUpperCase());
+}
+
 /**
  * Determines whether the specified symbol's provider supports the given timeframe.
  */
 export function isTimeframeSupported(symbol: string, timeframe: string): TimeframeSupportResult {
   const provider = getProviderFromSymbol(symbol);
   const providerDisplay = getProviderDisplayName(provider);
+
+  if (isRangeTimeframe(timeframe)) {
+    const supported = isL2ProviderKey(provider);
+    return {
+      supported,
+      provider,
+      providerDisplay,
+      reason: supported
+        ? undefined
+        : `Range charts require Level 2 tick feed (e.g. DataBridge). ${providerDisplay} is Level 1 only.`,
+    };
+  }
+
   const supportedList = PROVIDER_SUPPORTED_TIMEFRAMES[provider];
 
   if (!supportedList) {
@@ -188,10 +265,12 @@ export function getFallbackTimeframe(symbol: string, requestedTf: string): strin
 
 /**
  * Converts a timeframe string (e.g. '1s', '15m', '1h', '1D', '1W', '1M') to seconds.
+ * Range timeframes (e.g. '20R', '40R') are price-based and return 0.
  */
 export function timeframeToSeconds(tf: string): number {
   if (!tf) return 60;
   const clean = tf.trim();
+  if (isRangeTimeframe(clean)) return 0;
   const lower = clean.toLowerCase();
   if (lower === '1s') return 1;
   if (lower === '5s') return 5;
@@ -228,4 +307,16 @@ export function timeframeToSeconds(tf: string): number {
   if (lower.endsWith('w')) return (parseInt(lower, 10) || 1) * 604800;
 
   return 60;
+}
+
+/**
+ * Returns a stable numeric sort key for toolbar timeframe ordering.
+ * Time-based intervals sort chronologically by seconds; Range intervals sort afterward by tick span.
+ */
+export function getTimeframeSortOrder(tf: string): number {
+  const rangeTicks = parseRangeTimeframe(tf);
+  if (rangeTicks !== null) {
+    return 10_000_000 + rangeTicks;
+  }
+  return timeframeToSeconds(tf);
 }

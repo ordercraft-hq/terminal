@@ -352,6 +352,91 @@ console.log('\n--- 4. ROUNDRECT FALLBACK & REGISTRY / FALLBACK COMPATIBILITY ---
   );
 }
 
+console.log('\n--- 5. ANCHORED VOLUME PROFILE STRICT HIT-TESTING (NO GAPS) ---');
+{
+  const avp = new AnchoredVolumeProfileTool();
+  // Create two distant price clusters with a wide zero-volume gap between them (102..108)
+  const candles: Candle[] = [
+    { time: 1000, open: 100, high: 101, low: 100, close: 100.5, volume: 100 },
+    { time: 1060, open: 109, high: 110, low: 109, close: 109.5, volume: 1000 },
+  ];
+  const avpDrawing: UserDrawing = {
+    id: 'avp_hit_test',
+    type: 'anchored_volume_profile',
+    anchors: [{ time: 1000, price: 105 }],
+    options: {
+      ...avp.getDefaultOptions(),
+      rowsLayout: 'number_of_rows',
+      rowSize: 10,
+      widthPercent: 30, // maxBarWidth = 300px on 1000px width
+      placement: 'right',
+      showPOC: true,
+      showVAH: false,
+      showVAL: false,
+      histogramBoxColor: 'transparent',
+    },
+  };
+
+  // Price mapping: price 110 -> y=100, price 100 -> y=300 (20px per price unit)
+  const priceToY = (p: number) => 300 - (p - 100) * 20;
+  const ctx: DrawingRenderContext = {
+    ctx: {} as CanvasRenderingContext2D,
+    chart: {
+      timeScale: () => ({
+        timeToCoordinate: (t: number) => (t === 1000 ? 120 : 900),
+      }),
+    } as never,
+    series: {
+      priceToCoordinate: (p: number) => priceToY(p),
+    } as never,
+    candles,
+    width: 1000,
+    height: 400,
+    priceDecimals: 2,
+    isSelected: false,
+    isDraft: false,
+    pixelRatio: 1,
+    anchorToCoordinates: () => ({ x: 120, y: priceToY(105) }),
+    canvasToAnchor: () => null,
+  };
+
+  // Anchor handle hit returns handleIndex 0
+  const anchorHit = avp.hitTest(avpDrawing, 122, priceToY(105), ctx);
+  assert(
+    anchorHit !== null && anchorHit.hit && anchorHit.handleIndex === 0,
+    'AVP hitTest hits anchor handle with handleIndex=0'
+  );
+
+  // Empty zero-volume gap in the middle of the box (price 105, y=200, x=950 inside right-edge 300px area)
+  const gapHit = avp.hitTest(avpDrawing, 950, priceToY(105), ctx);
+  assert(
+    gapHit === null,
+    'AVP hitTest ignores zero-volume gaps inside profile area'
+  );
+
+  // Shorter bottom bar (~10% of maxVol => ~30px wide at right edge x=970..1000): clicking at x=800 (200px from right) must NOT hit!
+  const shortBarWhitespaceHit = avp.hitTest(avpDrawing, 800, priceToY(100.5), ctx);
+  assert(
+    shortBarWhitespaceHit === null,
+    'AVP hitTest ignores unused maxBarWidth whitespace left of short bars'
+  );
+
+  // Clicking directly on the drawn short bar near right edge (x=990, y at price 100.5) MUST hit with handleIndex=-1
+  const shortBarHit = avp.hitTest(avpDrawing, 990, priceToY(100.5), ctx);
+  assert(
+    shortBarHit !== null && shortBarHit.hit && shortBarHit.handleIndex === -1,
+    'AVP hitTest hits drawn volume bar pixels with handleIndex=-1'
+  );
+
+  // Clicking directly on POC line across [700..1000] MUST hit with handleIndex=-1
+  const profile = avp.getOrComputeProfile(avpDrawing, candles)!;
+  const pocHit = avp.hitTest(avpDrawing, 750, priceToY(profile.pocPrice), ctx);
+  assert(
+    pocHit !== null && pocHit.hit && pocHit.handleIndex === -1,
+    'AVP hitTest hits POC line'
+  );
+}
+
 console.log('\n========================================');
 console.log(`TOTAL DRAWINGS FIXES TESTS: ${totalTests}`);
 console.log(`PASSED: ${passedTests}`);

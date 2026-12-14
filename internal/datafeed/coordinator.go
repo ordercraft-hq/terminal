@@ -47,6 +47,22 @@ func (c *Coordinator) RegisterAlias(alias string, targetName string) {
 	}
 }
 
+// UnregisterProvider removes a provider and all aliases referencing it.
+func (c *Coordinator) UnregisterProvider(name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := strings.ToUpper(strings.TrimSpace(name))
+	target, ok := c.providers[key]
+	if !ok {
+		return
+	}
+	for k, p := range c.providers {
+		if k == key || p == target {
+			delete(c.providers, k)
+		}
+	}
+}
+
 // GetProvider retrieves a provider by exchange name.
 func (c *Coordinator) GetProvider(exchange string) (DataProvider, bool) {
 	c.mu.RLock()
@@ -123,6 +139,10 @@ func isNativeResolution(res string) bool {
 
 // isNativeResolutionForProvider checks if a resolution is natively supported by a specific provider.
 func isNativeResolutionForProvider(provider DataProvider, res string) bool {
+	if IsRangeResolution(res) {
+		_, isL2 := provider.(L2DataProvider)
+		return isL2
+	}
 	if provider != nil {
 		clean := strings.TrimSpace(res)
 		upper := strings.ToUpper(clean)
@@ -184,6 +204,12 @@ func (c *Coordinator) GetCandles(
 		provider, sym, err := c.ResolveProvider(fullSymbol)
 		if err != nil {
 			return nil, err
+		}
+
+		if IsRangeResolution(resolution) {
+			if _, isL2 := provider.(L2DataProvider); !isL2 {
+				return nil, fmt.Errorf("range chart timeframe %s requires a Level 2 tick provider (%s is Level 1 only)", resolution, provider.Name())
+			}
 		}
 
 		targetStepSec := ResolutionToSeconds(resolution)
@@ -266,7 +292,7 @@ func (c *Coordinator) GetCandles(
 
 		// Aggregate if needed at project level
 		if needsAggregation {
-			allCandles = AggregateCandles(allCandles, targetStepSec)
+			allCandles = AggregateCandlesForSymbol(allCandles, resolution, sym)
 		}
 
 		// If we have more than count, keep the most recent `count` bars
@@ -385,6 +411,39 @@ func (c *Coordinator) GetFootprint(ctx context.Context, fullSymbol, resolution s
 	}
 
 	return nil, fmt.Errorf("provider %s does not support Level 2 footprint data", prov.Name())
+}
+
+// DepthSnapshotProvider is optionally implemented by providers that expose synchronous Level 2 depth snapshots.
+type DepthSnapshotProvider interface {
+	GetDepth(ctx context.Context, symbol string, levels int) (OrderBookDepth, error)
+}
+
+// GetDepth queries a synchronous Level 2 order book depth snapshot from a capable provider.
+func (c *Coordinator) GetDepth(ctx context.Context, fullSymbol string, levels int) (OrderBookDepth, error) {
+	prov, sym, err := c.ResolveProvider(fullSymbol)
+	if err != nil {
+		return OrderBookDepth{}, err
+	}
+
+	if dp, ok := prov.(DepthSnapshotProvider); ok {
+		return dp.GetDepth(ctx, sym, levels)
+	}
+
+	return OrderBookDepth{}, fmt.Errorf("provider %s does not support depth snapshots", prov.Name())
+}
+
+// GetTicks retrieves historical execution ticks from a provider implementing TickHistoryProvider.
+func (c *Coordinator) GetTicks(ctx context.Context, fullSymbol string, from, to int64, limit int) ([]TickData, error) {
+	prov, sym, err := c.ResolveProvider(fullSymbol)
+	if err != nil {
+		return nil, err
+	}
+
+	if thp, ok := prov.(TickHistoryProvider); ok {
+		return thp.GetTickHistory(ctx, sym, from, to, limit)
+	}
+
+	return []TickData{}, nil
 }
 
 // GetProviderDataTier returns whether the resolved provider for the symbol is L1 or L2.

@@ -493,36 +493,94 @@ export const LeftDrawingBar: React.FC = () => {
       {renderToolGroup('shapes', <Square size={16} />, shapeTools)}
 
       {/* 5. Separate Long Position Tool */}
-      <button
-        onClick={() => {
-          setActiveTool('long_position');
-          setOpenGroup(null);
-        }}
-        className={`w-9 h-9 flex items-center justify-center rounded transition-colors relative cursor-pointer ${
-          activeTool === 'long_position'
-            ? 'bg-[#089981] text-white shadow-sm'
-            : 'text-[#089981] hover:text-white hover:bg-[#089981]/20'
-        }`}
-        title="Long Position (R:R Calculator)"
-      >
-        <TrendingUp size={16} />
-      </button>
+      <div className="relative flex items-center group">
+        <button
+          onClick={() => {
+            setActiveTool('long_position');
+            setOpenGroup(null);
+          }}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            toggleFavoriteDrawingTool('long_position');
+          }}
+          className={`w-9 h-9 flex items-center justify-center rounded transition-colors relative cursor-pointer ${
+            activeTool === 'long_position'
+              ? 'bg-[#089981] text-white shadow-sm'
+              : 'text-[#089981] hover:text-white hover:bg-[#089981]/20'
+          }`}
+          title="Long Position (R:R Calculator) • Right-click or star to favorite"
+        >
+          <TrendingUp size={16} />
+        </button>
+        <button
+          type="button"
+          id="star-standalone-long_position"
+          onClick={(e) => {
+            e.stopPropagation();
+            toggleFavoriteDrawingTool('long_position');
+          }}
+          className={`absolute -right-2 top-1 w-3.5 h-3.5 rounded flex items-center justify-center transition-all cursor-pointer z-10 ${
+            favoriteDrawingTools.includes('long_position')
+              ? 'opacity-100 bg-[#2a2e39] text-white'
+              : 'opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto bg-[#2a2e39] text-[#787b86] hover:text-white'
+          }`}
+          title={
+            favoriteDrawingTools.includes('long_position')
+              ? 'Remove Long Position from favorites'
+              : 'Add Long Position to favorites'
+          }
+        >
+          <Star
+            size={9}
+            className={favoriteDrawingTools.includes('long_position') ? 'text-white fill-white' : ''}
+          />
+        </button>
+      </div>
 
       {/* 6. Separate Short Position Tool */}
-      <button
-        onClick={() => {
-          setActiveTool('short_position');
-          setOpenGroup(null);
-        }}
-        className={`w-9 h-9 flex items-center justify-center rounded transition-colors relative cursor-pointer ${
-          activeTool === 'short_position'
-            ? 'bg-[#f23645] text-white shadow-sm'
-            : 'text-[#f23645] hover:text-white hover:bg-[#f23645]/20'
-        }`}
-        title="Short Position (R:R Calculator)"
-      >
-        <TrendingDown size={16} />
-      </button>
+      <div className="relative flex items-center group">
+        <button
+          onClick={() => {
+            setActiveTool('short_position');
+            setOpenGroup(null);
+          }}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            toggleFavoriteDrawingTool('short_position');
+          }}
+          className={`w-9 h-9 flex items-center justify-center rounded transition-colors relative cursor-pointer ${
+            activeTool === 'short_position'
+              ? 'bg-[#f23645] text-white shadow-sm'
+              : 'text-[#f23645] hover:text-white hover:bg-[#f23645]/20'
+          }`}
+          title="Short Position (R:R Calculator) • Right-click or star to favorite"
+        >
+          <TrendingDown size={16} />
+        </button>
+        <button
+          type="button"
+          id="star-standalone-short_position"
+          onClick={(e) => {
+            e.stopPropagation();
+            toggleFavoriteDrawingTool('short_position');
+          }}
+          className={`absolute -right-2 top-1 w-3.5 h-3.5 rounded flex items-center justify-center transition-all cursor-pointer z-10 ${
+            favoriteDrawingTools.includes('short_position')
+              ? 'opacity-100 bg-[#2a2e39] text-white'
+              : 'opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto bg-[#2a2e39] text-[#787b86] hover:text-white'
+          }`}
+          title={
+            favoriteDrawingTools.includes('short_position')
+              ? 'Remove Short Position from favorites'
+              : 'Add Short Position to favorites'
+          }
+        >
+          <Star
+            size={9}
+            className={favoriteDrawingTools.includes('short_position') ? 'text-white fill-white' : ''}
+          />
+        </button>
+      </div>
 
       {/* 7. Prediction & Measurement Group */}
       {renderToolGroup('measure', <Ruler size={16} className="text-[#2962ff]" />, measureTools)}

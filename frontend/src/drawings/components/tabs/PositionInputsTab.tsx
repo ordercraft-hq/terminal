@@ -21,7 +21,7 @@ export const PositionInputsTab: React.FC<PositionInputsTabProps> = ({
   const targetPrice = anchors[1]?.price ?? 0;
   const stopPrice = anchors[2]?.price ?? 0;
 
-  const tickSize = Math.pow(10, -Math.min(6, Math.max(0, priceDecimals))) || 0.01;
+  const tickSize = opts.tickSize || Math.pow(10, -Math.min(6, Math.max(0, priceDecimals))) || 0.01;
 
   const profitTicks =
     tickSize > 0 ? Math.round(Math.abs(targetPrice - entryPrice) / tickSize) : 0;
@@ -39,13 +39,21 @@ export const PositionInputsTab: React.FC<PositionInputsTabProps> = ({
 
   const updateAnchorPrice = (index: number, newPrice: number) => {
     const nextAnchors = anchors.map((a, i) => (i === index ? { ...a, price: newPrice } : { ...a }));
+    const nextEntry = nextAnchors[0]?.price ?? entryPrice;
+    const nextTarget = nextAnchors[1]?.price ?? targetPrice;
+    const nextStop = nextAnchors[2]?.price ?? stopPrice;
+    const nextProfitTicks = tickSize > 0 ? Math.round(Math.abs(nextTarget - nextEntry) / tickSize) : 0;
+    const nextStopTicks = tickSize > 0 ? Math.round(Math.abs(nextStop - nextEntry) / tickSize) : 0;
     onChange({
       anchors: nextAnchors,
       options: {
         ...opts,
-        entryPrice: index === 0 ? newPrice : opts.entryPrice,
-        profitLevelPrice: index === 1 ? newPrice : opts.profitLevelPrice,
-        stopLevelPrice: index === 2 ? newPrice : opts.stopLevelPrice,
+        tickSize,
+        entryPrice: nextEntry,
+        profitLevelPrice: nextTarget,
+        stopLevelPrice: nextStop,
+        profitLevelTicks: nextProfitTicks,
+        stopLevelTicks: nextStopTicks,
       },
     });
   };

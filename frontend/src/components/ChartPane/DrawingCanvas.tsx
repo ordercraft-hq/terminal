@@ -17,6 +17,7 @@ import { transport } from '../../transport/client';
 import type { Candle } from '../../transport/client';
 import { getPriceDecimals, detectTickSizeFromCandles, snapPriceToTick } from '../../utils/priceFormatting';
 import { drawingRegistry } from '../../drawings/registry';
+import { drawingTemplateManager } from '../../drawings/templates/DrawingTemplateManager';
 import { isDrawingVisibleOnTimeframe } from '../../drawings/types';
 import type { TrendlineOptions, FRVPOptions, AVPOptions, AnchoredVWAPOptions } from '../../drawings/types';
 import { DrawingQuickToolbar } from '../../drawings/components/DrawingQuickToolbar';
@@ -28,6 +29,7 @@ const DrawingSettingsModal = React.lazy(() =>
 );
 import {
   getPlotDimensions,
+  inferBarIntervalSec,
   snapToCandleOHLC as snapToCandleOHLCHelper,
   anchorToCanvas as anchorToCanvasHelper,
   canvasToAnchor as canvasToAnchorHelper,
@@ -267,7 +269,8 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = React.memo(({
   }
   const cloneOnDragRef = useRef<CloneOnDragState | null>(null);
 
-  // Load drawings from backend SQLite when symbol or layout changes
+  // Load drawings from backend SQLite when symbol, layoutId, or layoutVersion (setLayout reset) changes
+  const layoutVersion = useSyncStore((s) => s.layoutVersion);
   useEffect(() => {
     let isCurrent = true;
     const cacheKey = `${layoutId}:${currentSymbol}`;
@@ -299,7 +302,7 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = React.memo(({
     return () => {
       isCurrent = false;
     };
-  }, [layoutId, currentSymbol, loadDrawingsForSymbol]);
+  }, [layoutId, currentSymbol, layoutVersion, loadDrawingsForSymbol]);
 
   // Synchronize crosshair lines and price/time scale pills on chart during drafting or dragging
   const updateChartCrosshair = useCallback(
@@ -544,6 +547,105 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = React.memo(({
     [chart, series, candles]
   );
 
+  // Build proportional 3-anchor geometry [entry, target, stop] for Long/Short Position placement & preview
+  const buildPositionAnchors = useCallback(
+    (entryAnchor: LogicalAnchor, isLong: boolean): LogicalAnchor[] => {
+      const barDt = inferBarIntervalSec(candles);
+      const t1 = entryAnchor.time;
+      const t2 = t1 + 12 * barDt;
+      const pEntry = entryAnchor.price;
+
+      let pTarget = 0;
+      let pStop = 0;
+
+      if (series) {
+        const yEntry = series.priceToCoordinate(pEntry);
+        if (yEntry !== null && !isNaN(yEntry)) {
+          const targetY = isLong ? yEntry - 60 : yEntry + 60;
+          const stopY = isLong ? yEntry + 30 : yEntry - 30;
+          const calcTarget = series.coordinateToPrice(targetY as any);
+          const calcStop = series.coordinateToPrice(stopY as any);
+          if (
+            calcTarget !== null &&
+            calcStop !== null &&
+            !isNaN(calcTarget) &&
+            !isNaN(calcStop) &&
+            calcTarget !== pEntry &&
+            calcStop !== pEntry
+          ) {
+            pTarget = calcTarget;
+            pStop = calcStop;
+          }
+        }
+      }
+
+      if (!pTarget || !pStop) {
+        const recentCandles = candles.slice(-15);
+        const avgBarRange =
+          recentCandles.length > 0
+            ? recentCandles.reduce((acc, c) => acc + Math.abs(c.high - c.low), 0) / recentCandles.length
+            : Math.max(0.01, Math.abs(pEntry) * 0.0015);
+        const targetDelta = Math.max(avgBarRange * 2.0, Math.abs(pEntry) * 0.002);
+        const stopDelta = Math.max(avgBarRange * 1.0, Math.abs(pEntry) * 0.001);
+        pTarget = isLong ? pEntry + targetDelta : pEntry - targetDelta;
+        pStop = isLong ? pEntry - stopDelta : pEntry + stopDelta;
+      }
+
+      const tick = detectTickSizeFromCandles(candles, currentSymbol);
+      pTarget = snapPriceToTick(pTarget, tick);
+      pStop = snapPriceToTick(pStop, tick);
+
+      return [
+        { time: t1, price: pEntry },
+        { time: t2, price: pTarget },
+        { time: t2, price: pStop },
+      ];
+    },
+    [candles, series, currentSymbol]
+  );
+
+  // Create a new drawing with tool defaults overlaid with the user's last customized style for that toolType
+  const createConfiguredDrawing = useCallback(
+    (
+      toolType: DrawingToolType,
+      id: string,
+      anchors: LogicalAnchor[],
+      drawingPaneId?: string,
+      defaultColor?: string
+    ): UserDrawing => {
+      const base: UserDrawing = drawingRegistry.has(toolType)
+        ? drawingRegistry.get(toolType)!.createDefaultDrawing(
+            id,
+            anchors,
+            currentSymbol,
+            drawingPaneId,
+            defaultColor
+          )
+        : {
+            id,
+            type: toolType,
+            anchors,
+            color: defaultColor || '#2962ff',
+            symbol: currentSymbol,
+            paneId: drawingPaneId,
+          };
+
+      if ((toolType === 'long_position' || toolType === 'short_position') && anchors.length >= 3) {
+        const tick = detectTickSizeFromCandles(candles, currentSymbol);
+        base.options = {
+          ...(base.options || {}),
+          tickSize: tick,
+          entryPrice: anchors[0].price,
+          profitLevelPrice: anchors[1].price,
+          stopLevelPrice: anchors[2].price,
+        };
+      }
+
+      return drawingTemplateManager.applyLastUsedSettings(base);
+    },
+    [candles, currentSymbol]
+  );
+
   // Hit test drawings on coordinate (px, py)
   const hitTestDrawing = useCallback(
     (px: number, py: number): { drawingId: string; handleIndex: number } | null => {
@@ -700,18 +802,28 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = React.memo(({
 
       const hit = hitTestDrawingRef.current(x, y);
       if (hit) {
-        e.stopPropagation();
-        e.preventDefault();
+        const targetDrawing = visibleDrawingsRef.current.find((d) => d.id === hit.drawingId);
+        const isVolumeProfileType =
+          targetDrawing?.type === 'anchored_volume_profile' ||
+          targetDrawing?.type === 'fixed_range_volume_profile';
+        const isAnchorOnlyBody = isVolumeProfileType && hit.handleIndex < 0;
+        const wasSelected = selectedDrawingIdRef.current === hit.drawingId;
+        const requiresSelectionBeforeDrag =
+          targetDrawing?.type === 'fixed_range_volume_profile' && !wasSelected;
+
+        if (!isAnchorOnlyBody && !requiresSelectionBeforeDrag) {
+          e.stopPropagation();
+          e.preventDefault();
+        }
 
         if (curPaneId) {
           setActivePaneIdRef.current(curPaneId);
         }
         setSelectedDrawingIdRef.current(hit.drawingId);
 
-        const targetDrawing = visibleDrawingsRef.current.find((d) => d.id === hit.drawingId);
         const isLocked = drawingsLockedRef.current || !!targetDrawing?.locked;
 
-        if (!isLocked && targetDrawing) {
+        if (!isLocked && targetDrawing && !isAnchorOnlyBody && !requiresSelectionBeforeDrag) {
           const rawAnchor = canvasToAnchorRef.current(x, y);
           if (rawAnchor) {
             const isCtrl = Boolean(e.ctrlKey || e.metaKey || isCtrlPressedRef.current);
@@ -746,6 +858,8 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = React.memo(({
               });
             }
           }
+        } else if (isAnchorOnlyBody) {
+          cloneOnDragRef.current = null;
         }
       } else {
         cloneOnDragRef.current = null;
@@ -769,7 +883,14 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = React.memo(({
         const x = e.clientX - rect.left;
         const y = e.clientY - rect.top;
         const hit = hitTestDrawingRef.current(x, y);
-        if (!hit) {
+        const hitDrawing = hit ? visibleDrawingsRef.current.find((d) => d.id === hit.drawingId) : undefined;
+        const isVolumeProfileHit =
+          hitDrawing?.type === 'anchored_volume_profile' ||
+          hitDrawing?.type === 'fixed_range_volume_profile';
+        const isUnselectedFRVP =
+          hitDrawing?.type === 'fixed_range_volume_profile' &&
+          selectedDrawingIdRef.current !== hit?.drawingId;
+        if (!hit || (isVolumeProfileHit && (hit.handleIndex < 0 || isUnselectedFRVP))) {
           isPanningChart = true;
         }
       }
@@ -823,6 +944,17 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = React.memo(({
           } else {
             cur = 'grab';
           }
+        } else if (
+          (targetDrawing?.type === 'anchored_volume_profile' ||
+            targetDrawing?.type === 'fixed_range_volume_profile') &&
+          hit.handleIndex < 0
+        ) {
+          cur = 'pointer';
+        } else if (
+          targetDrawing?.type === 'fixed_range_volume_profile' &&
+          selectedDrawingIdRef.current !== hit.drawingId
+        ) {
+          cur = 'pointer';
         } else {
           cur = hit.handleIndex >= 0 ? 'move' : 'grab';
         }
@@ -1160,10 +1292,53 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = React.memo(({
       }
     });
 
-    // 2. Draw in-progress draft drawing
+    // 2. Draw in-progress draft drawing (plus live cursor ghost preview for single-click Position tools)
     const currentMousePos = currentMousePosRef.current;
     const snapPoint = snapPointRef.current;
     const isCtrlPressed = isCtrlPressedRef.current;
+
+    if ((activeTool === 'long_position' || activeTool === 'short_position') && currentMousePos && draftAnchors.length === 0) {
+      const mouseAnchor = canvasToAnchor(currentMousePos.x, currentMousePos.y);
+      if (mouseAnchor) {
+        const { anchor: snappedAnchor } = snapToCandleOHLC(
+          mouseAnchor,
+          currentMousePos.x,
+          currentMousePos.y,
+          isCtrlPressed
+        );
+        const tool = drawingRegistry.get(activeTool);
+        if (tool) {
+          const previewAnchors = buildPositionAnchors(snappedAnchor, activeTool === 'long_position');
+          const previewDrawing = createConfiguredDrawing(
+            activeTool,
+            'draft_pos',
+            previewAnchors,
+            paneId
+          );
+          ctx.save();
+          ctx.globalAlpha = 0.72;
+          tool.render(
+            {
+              ctx,
+              chart,
+              series,
+              candles,
+              width,
+              height,
+              priceDecimals,
+              isSelected: false,
+              isDraft: true,
+              pixelRatio: dpr,
+              anchorToCoordinates: anchorToCanvas,
+              canvasToAnchor,
+              timezone: currentTimezone,
+            },
+            previewDrawing
+          );
+          ctx.restore();
+        }
+      }
+    }
 
     if (activeTool !== 'cursor' && draftAnchors.length > 0 && currentMousePos) {
       const mouseAnchor = canvasToAnchor(currentMousePos.x, currentMousePos.y);
@@ -1189,10 +1364,10 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = React.memo(({
         if (drawingRegistry.has(activeTool)) {
           const tool = drawingRegistry.get(activeTool)!;
           const draftColor = activeTool === 'rotated_rectangle' ? '#089981' : '#2962ff';
-          const draftDrawing = tool.createDefaultDrawing(
+          const draftDrawing = createConfiguredDrawing(
+            activeTool,
             'draft',
             [...draftAnchors, finalDraftAnchor],
-            currentSymbol,
             paneId,
             draftColor
           );
@@ -1361,6 +1536,8 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = React.memo(({
     draftAnchors,
     anchorToCanvas,
     canvasToAnchor,
+    buildPositionAnchors,
+    createConfiguredDrawing,
     snapToCandleOHLC,
     plotSize,
     getExactPlotDimensions,
@@ -1518,17 +1695,13 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = React.memo(({
     (anchorsToCommit: LogicalAnchor[]) => {
       if (anchorsToCommit.length < 2) return;
       const id = `draw_${Date.now()}_${Math.random().toString(36).substr(2, 4)}`;
-      const tool = drawingRegistry.get('path');
-      const newDrawing: UserDrawing = tool
-        ? tool.createDefaultDrawing(id, anchorsToCommit, currentSymbol, targetPaneId, '#2962ff')
-        : {
-            id,
-            type: 'path',
-            anchors: anchorsToCommit,
-            color: '#2962ff',
-            symbol: currentSymbol,
-            paneId: targetPaneId,
-          };
+      const newDrawing = createConfiguredDrawing(
+        'path',
+        id,
+        anchorsToCommit,
+        targetPaneId,
+        '#2962ff'
+      );
       addDrawing(newDrawing);
       if (paneId) {
         setActivePaneId(paneId);
@@ -1549,7 +1722,7 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = React.memo(({
         })
         .catch(console.error);
     },
-    [currentSymbol, paneId, targetPaneId, addDrawing, setActivePaneId, setSelectedDrawingId, setActiveTool, layoutId]
+    [currentSymbol, paneId, targetPaneId, addDrawing, setActivePaneId, setSelectedDrawingId, setActiveTool, layoutId, createConfiguredDrawing]
   );
 
   // Pointer event handlers on Canvas
@@ -1636,83 +1809,15 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = React.memo(({
 
       if (singleClickTools.includes(activeTool)) {
         if (activeTool === 'long_position' || activeTool === 'short_position') {
-          const barDt =
-            candles.length >= 2
-              ? Math.max(1, candles[candles.length - 1].time - candles[candles.length - 2].time)
-              : 60;
-          const t1 = anchor.time;
-          // Compact default width: 12 bars instead of 30 bars
-          const t2 = t1 + 12 * barDt;
-          const pEntry = anchor.price;
           const isLong = activeTool === 'long_position';
-
-          let pTarget = 0;
-          let pStop = 0;
-
-          // 1. Preferred: Pixel-proportional sizing from active chart series so it fits comfortably within view (~55px target, ~28px stop)
-          if (series) {
-            const yEntry = series.priceToCoordinate(pEntry);
-            if (yEntry !== null && !isNaN(yEntry)) {
-              const targetY = isLong ? yEntry - 60 : yEntry + 60;
-              const stopY = isLong ? yEntry + 30 : yEntry - 30;
-              const calcTarget = series.coordinateToPrice(targetY as any);
-              const calcStop = series.coordinateToPrice(stopY as any);
-              if (
-                calcTarget !== null &&
-                calcStop !== null &&
-                !isNaN(calcTarget) &&
-                !isNaN(calcStop) &&
-                calcTarget > 0 &&
-                calcStop > 0
-              ) {
-                pTarget = calcTarget;
-                pStop = calcStop;
-              }
-            }
-          }
-
-          // 2. Fallback: Recent candle volatility (average candle range * 2.0 for target, * 1.0 for stop)
-          if (!pTarget || !pStop) {
-            const recentCandles = candles.slice(-15);
-            const avgBarRange =
-              recentCandles.length > 0
-                ? recentCandles.reduce((acc, c) => acc + Math.abs(c.high - c.low), 0) / recentCandles.length
-                : pEntry * 0.0015;
-            const targetDelta = Math.max(avgBarRange * 2.0, pEntry * 0.002);
-            const stopDelta = Math.max(avgBarRange * 1.0, pEntry * 0.001);
-            pTarget = isLong ? pEntry + targetDelta : pEntry - targetDelta;
-            pStop = isLong ? pEntry - stopDelta : pEntry + stopDelta;
-          }
-
-          // Snap target and stop to the symbol's tick size
-          const tick = detectTickSizeFromCandles(candles, currentSymbol);
-          pTarget = snapPriceToTick(pTarget, tick);
-          pStop = snapPriceToTick(pStop, tick);
-
-          const defaultOpts = drawingRegistry.has(activeTool)
-            ? drawingRegistry.get(activeTool)!.getDefaultOptions()
-            : {};
-
-          const newDrawing: UserDrawing = {
-            id: `draw_${Date.now()}_${Math.random().toString(36).substr(2, 4)}`,
-            type: activeTool,
-            anchors: [
-              { time: t1, price: pEntry },
-              { time: t2, price: pTarget },
-              { time: t2, price: pStop },
-            ],
-            color: isLong ? '#089981' : '#f23645',
-            lineWidth: 1.5,
-            lineStyle: 'solid',
-            symbol: currentSymbol,
-            paneId: targetPaneId,
-            options: {
-              ...defaultOpts,
-              entryPrice: pEntry,
-              profitLevelPrice: pTarget,
-              stopLevelPrice: pStop,
-            },
-          };
+          const posAnchors = buildPositionAnchors(anchor, isLong);
+          const newDrawing = createConfiguredDrawing(
+            activeTool,
+            `draw_${Date.now()}_${Math.random().toString(36).substr(2, 4)}`,
+            posAnchors,
+            targetPaneId,
+            isLong ? '#089981' : '#f23645'
+          );
           addDrawing(newDrawing);
           if (paneId) {
             setActivePaneId(paneId);
@@ -1762,22 +1867,13 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = React.memo(({
           initialAnchor = { time: closestCandle.time, price: anchor.price };
         }
 
-        const newDrawing: UserDrawing = drawingRegistry.has(activeTool)
-          ? drawingRegistry.get(activeTool)!.createDefaultDrawing(
-              `draw_${Date.now()}_${Math.random().toString(36).substr(2, 4)}`,
-              [initialAnchor],
-              currentSymbol,
-              targetPaneId,
-              '#2962ff'
-            )
-          : {
-              id: `draw_${Date.now()}_${Math.random().toString(36).substr(2, 4)}`,
-              type: activeTool,
-              anchors: [initialAnchor],
-              color: '#2962ff',
-              symbol: currentSymbol,
-              paneId: targetPaneId,
-            };
+        const newDrawing = createConfiguredDrawing(
+          activeTool,
+          `draw_${Date.now()}_${Math.random().toString(36).substr(2, 4)}`,
+          [initialAnchor],
+          targetPaneId,
+          '#2962ff'
+        );
         addDrawing(newDrawing);
         if (paneId) {
           setActivePaneId(paneId);
@@ -1824,22 +1920,13 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = React.memo(({
 
           const id = `draw_${Date.now()}_${Math.random().toString(36).substr(2, 4)}`;
           const defaultColor = activeTool === 'rotated_rectangle' ? '#089981' : '#2962ff';
-          const newDrawing: UserDrawing = drawingRegistry.has(activeTool)
-            ? drawingRegistry.get(activeTool)!.createDefaultDrawing(
-                id,
-                [draftAnchors[0], draftAnchors[1], finalThirdAnchor],
-                currentSymbol,
-                targetPaneId,
-                defaultColor
-              )
-            : {
-                id,
-                type: activeTool,
-                anchors: [draftAnchors[0], draftAnchors[1], finalThirdAnchor],
-                color: defaultColor,
-                symbol: currentSymbol,
-                paneId: targetPaneId,
-              };
+          const newDrawing = createConfiguredDrawing(
+            activeTool,
+            id,
+            [draftAnchors[0], draftAnchors[1], finalThirdAnchor],
+            targetPaneId,
+            defaultColor
+          );
           addDrawing(newDrawing);
           if (paneId) {
             setActivePaneId(paneId);
@@ -1911,25 +1998,13 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = React.memo(({
         }
 
         const id = `draw_${Date.now()}_${Math.random().toString(36).substr(2, 4)}`;
-        let newDrawing: UserDrawing;
-        if (drawingRegistry.has(activeTool)) {
-          newDrawing = drawingRegistry.get(activeTool)!.createDefaultDrawing(
-            id,
-            finalAnchors,
-            currentSymbol,
-            targetPaneId,
-            defaultColor
-          );
-        } else {
-          newDrawing = {
-            id,
-            type: activeTool,
-            anchors: finalAnchors,
-            color: defaultColor,
-            symbol: currentSymbol,
-            paneId: targetPaneId,
-          };
-        }
+        const newDrawing = createConfiguredDrawing(
+          activeTool,
+          id,
+          finalAnchors,
+          targetPaneId,
+          defaultColor
+        );
         addDrawing(newDrawing);
         if (paneId) {
           setActivePaneId(paneId);
@@ -1988,6 +2063,8 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = React.memo(({
             startAnchor: anchor,
             initialAnchors: targetDrawing.anchors.map((a) => ({ ...a })),
           });
+        } else if (targetDrawing.type === 'anchored_volume_profile') {
+          cloneOnDragRef.current = null;
         } else {
           cloneOnDragRef.current = null;
           // Drag entire drawing
@@ -2066,6 +2143,16 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = React.memo(({
   const finalizeDrawingRelease = useCallback((drawing: UserDrawing | undefined) => {
     if (!drawing) return;
     let finalDrawing = drawing;
+    if ((drawing.type === 'long_position' || drawing.type === 'short_position') && drawing.anchors.length >= 3) {
+      const nextOpts = {
+        ...(drawing.options || {}),
+        entryPrice: drawing.anchors[0].price,
+        profitLevelPrice: drawing.anchors[1].price,
+        stopLevelPrice: drawing.anchors[2].price,
+      };
+      updateDrawing(drawing.id, { options: nextOpts });
+      finalDrawing = { ...drawing, options: nextOpts };
+    }
     if (drawing.type === 'fixed_range_volume_profile' && drawing.anchors.length >= 2) {
       const tool = drawingRegistry.get('fixed_range_volume_profile') as FixedRangeVolumeProfileTool | undefined;
       const profile = tool?.getOrComputeProfile?.(drawing, candlesRef.current, (drawing.options as FRVPOptions) || {});
@@ -2153,13 +2240,20 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = React.memo(({
       if (currentHandle && !drawingsLocked) {
         const rawAnchor = canvasToAnchor(x, y);
         if (rawAnchor) {
-          const { anchor, snapCoord } = snapToCandleOHLC(rawAnchor, x, y, isCtrl);
-          snapPointRef.current = snapCoord;
-          const targetX = snapCoord ? snapCoord.x : x;
-          const targetY = snapCoord ? snapCoord.y : y;
+          const drawing = curDrawings.find((d) => d.id === currentHandle.drawingId);
+          const isPositionWholeOrWidth =
+            (drawing?.type === 'long_position' || drawing?.type === 'short_position') &&
+            (currentHandle.handleIndex === 0 || currentHandle.handleIndex === 3) &&
+            !isCtrl;
+          const snapped = isPositionWholeOrWidth
+            ? { anchor: rawAnchor, snapCoord: null }
+            : snapToCandleOHLC(rawAnchor, x, y, isCtrl);
+          const anchor = snapped.anchor;
+          snapPointRef.current = snapped.snapCoord;
+          const targetX = snapped.snapCoord ? snapped.snapCoord.x : x;
+          const targetY = snapped.snapCoord ? snapped.snapCoord.y : y;
           updateChartCrosshair(anchor, targetX, targetY);
 
-          const drawing = curDrawings.find((d) => d.id === currentHandle.drawingId);
           if (drawing && !drawing.locked) {
             const init = currentHandle.initialAnchors || drawing.anchors;
             const start = currentHandle.startAnchor || init[0];
@@ -2174,10 +2268,7 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = React.memo(({
                 nextAnchors[2] = { time: init[2].time, price: anchor.price };
               } else if (currentHandle.handleIndex === 3) {
                 // Resize Duration / Width: Adjust end time of target and stop, keeping both prices untouched!
-                const barDt =
-                  curCandles.length >= 2
-                    ? Math.max(1, curCandles[curCandles.length - 1].time - curCandles[curCandles.length - 2].time)
-                    : 60;
+                const barDt = inferBarIntervalSec(curCandles);
                 const minTime = init[0].time + barDt;
                 const newEndTime = Math.max(minTime, anchor.time);
                 nextAnchors[1] = { time: newEndTime, price: init[1].price };
@@ -2901,7 +2992,7 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = React.memo(({
           initialCoords={getToolbarCoords(selectedDrawingObj)}
           getDrawingCoords={() => getToolbarCoords(selectedDrawingObj)}
           containerBounds={plotSize}
-          onUpdate={(updates) => {
+          onUpdate={(updates, skipLastUsed = false) => {
             if (selectedDrawingId) {
               if (updates.hidden === true) {
                 const idToHide = selectedDrawingId;
@@ -2933,17 +3024,27 @@ export const DrawingCanvas: React.FC<DrawingCanvasProps> = React.memo(({
                   ...(updatedObj.options || {}),
                   ...(updates.options || {}),
                 };
+                const nextDrawing: UserDrawing = {
+                  ...updatedObj,
+                  ...updates,
+                  options: mergedOptions,
+                };
+                const hasStyleChange =
+                  updates.color !== undefined ||
+                  updates.lineWidth !== undefined ||
+                  updates.lineStyle !== undefined ||
+                  updates.text !== undefined ||
+                  updates.options !== undefined;
+                if (!skipLastUsed && hasStyleChange) {
+                  drawingTemplateManager.saveLastUsedSettings(nextDrawing);
+                }
                 transport
                   .saveDrawing({
                     id: updatedObj.id,
                     layout_id: layoutId,
                     tool_type: updatedObj.type,
                     symbol: currentSymbol,
-                    data: JSON.stringify({
-                      ...updatedObj,
-                      ...updates,
-                      options: mergedOptions,
-                    }),
+                    data: JSON.stringify(nextDrawing),
                   })
                   .catch(console.error);
               }

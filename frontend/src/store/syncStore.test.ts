@@ -138,6 +138,41 @@ console.log('\n--- 5. DEBOUNCED PERSIST STORAGE ---');
   );
 }
 
+console.log('\n--- 6. FAVORITE POSITION TOOLS PERSISTENCE & INDICATOR DROPDOWN SETTING ---');
+{
+  const s = useSyncStore.getState();
+  s.setFavoriteDrawingTools([]);
+  s.toggleFavoriteDrawingTool('long_position');
+  s.toggleFavoriteDrawingTool('short_position');
+
+  // Allow queueMicrotask immediate flush to execute
+  await Promise.resolve();
+
+  const curFavs = useSyncStore.getState().favoriteDrawingTools;
+  assert(
+    curFavs.includes('long_position') && curFavs.includes('short_position'),
+    'Long and Short Position tools added to favoriteDrawingTools'
+  );
+
+  const backupRaw = localStorageStore.get('ordercraft_favorite_drawing_tools_v1') || '';
+  assert(
+    backupRaw.includes('long_position') && backupRaw.includes('short_position'),
+    'Favorites immediately backed up to localStorage without waiting 300ms debounce'
+  );
+
+  const syncedRaw = localStorageStore.get('ordercraft_workspace_sync_v2') || '';
+  assert(
+    syncedRaw.includes('long_position') && syncedRaw.includes('short_position'),
+    'Favorites flushed to ordercraft_workspace_sync_v2'
+  );
+
+  s.updatePaneSettings('pane-1', { statusHideIndicatorsDropdown: true }, true);
+  assert(
+    useSyncStore.getState().panes['pane-1']?.settings?.statusHideIndicatorsDropdown === true,
+    'statusHideIndicatorsDropdown persists per-pane'
+  );
+}
+
 console.log('\n========================================');
 console.log(`TOTAL TESTS: ${totalTests}`);
 console.log(`PASSED: ${passedTests}`);

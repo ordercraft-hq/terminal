@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.4.0] - 2026-12-14
+
+### Added
+- **L2 Depth Heatmap View (`HeatmapChartView` + `HeatmapDataModel` + `HeatmapPanel`):**
+  - Added full-canvas Level 2 resting order-book heatmap visualization with configurable color palettes (**Obsidian**, **Thermal**, **Emerald**, **Classic**), intensity scaling, and `HeatmapDepthFrame` live/backfill WebSocket streaming in `internal/server/hub.go`.
+- **Orderflow & Structural Primitives Suite (`frontend/src/indicators/primitives/`):**
+  - `BigTradesPrimitive`: Real-time large execution bubble markers with volume threshold filtering.
+  - `FootprintImbalanceChartPrimitive`: Diagonal imbalance markers and stacked imbalance zone tracking.
+  - `FvgIfvgPrimitive`: Fair Value Gap (FVG) and Inverse FVG (iFVG) detection with mitigation tracking.
+  - `KzpPrimitive`: ICT Killzones and session pivot markers.
+  - `VpVwapLevelsPrimitive`: ETH/RTH session Volume Profile, POC, Value Area, HVN/LVN zones, and VWAP series.
+  - `cvdBars.ts`: Cumulative Volume Delta (CVD) OHLC bar calculation and rendering.
+- **Range Bar Engine (`<N>R`) & CME Session Timing:**
+  - Added price-range bar parsing and aggregation (`internal/datafeed/range.go`, `frontend/src/utils/rangeTimeframe.test.ts`).
+  - Added CME session boundary bucketing (`SessionBucketTime`, `IsCMESessionSymbol`) in `internal/datafeed/aggregator.go` and accurate exchange schedule states in `frontend/src/utils/marketHours.ts`.
+- **Full Provider Edit & Delete Management (`ProvidersPanel` + `/api/providers/configure`):**
+  - Enabled Edit (`Settings`) and Delete/Disconnect (`Trash2` with inline confirmation) buttons across all connected providers (`DATABRIDGE`, `BINANCE`, `BYBIT`, `COINBASE`, `ALPACA`, `OANDA`).
+  - Added endpoint URL editing (`endpointUrl`), environment switching (`live`/`delayed` for DataBridge, `global`/`us` for Binance), bearer token support for DataBridge HTTP/WS requests, and persistent SQLite disconnect/re-enable support.
+
+### Fixed & Changed
+- **Live Candle `Open` & OHLC Synchronization (`ChartPane` + `L2CandleSyncer` / `DeltaAggregator`):**
+  - Eliminated mid-bar OHLC twitching after timeframe switches by preserving authoritative `subscribeLiveKline` candles in standard chart modes, safely merging forming footprint bars (`liveCandleMerge.ts`), and seeding/syncing `DeltaAggregator` with authoritative L1 candles via `SyncCandle` and `SeedLevels`.
+- **Help Panel & Clean-Room Hygiene:**
+  - Reordered **Help & Shortcuts** panel to display the **ORDERCRAFT Terminal** card cleanly above keyboard shortcuts, with clickable `lightweight-charts v5` and repository links.
+  - Removed deprecated provider stubs and completed full clean-room naming & open-source compliance pass across UI, docs, and backend code.
+
+---
+
 ## [0.3.0] - 2026-11-27
 
 ### Added

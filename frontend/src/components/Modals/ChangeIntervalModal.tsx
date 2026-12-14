@@ -69,6 +69,20 @@ export function parseInterval(raw: string): ParsedInterval {
     };
   }
 
+  // 2b. Range suffix (r, R, range: e.g. 20R, 40R, 40r)
+  const rangeMatch = input.match(/^(\d+)\s*(?:r|range)$/i);
+  if (rangeMatch) {
+    const num = parseInt(rangeMatch[1], 10);
+    if (num <= 0 || num > 100000) {
+      return { isValid: false, timeframe: '', label: 'Invalid interval' };
+    }
+    return {
+      isValid: true,
+      timeframe: `${num}R`,
+      label: `${num} Range (L2 Tick Bars)`,
+    };
+  }
+
   // 3. Number + Second suffix (s, S, sec)
   const secMatch = input.match(/^(\d+)\s*(s|sec)$/i);
   if (secMatch) {
@@ -251,7 +265,7 @@ export const ChangeIntervalModal: React.FC = () => {
             {/* Tooltip Bubble */}
             {showTooltip && (
               <div className="absolute bottom-full mb-2.5 left-1/2 -translate-x-1/2 w-[270px] bg-[#2a2e39] border border-[#363a45] rounded-lg p-2.5 text-[11.5px] leading-relaxed text-[#d1d4dc] shadow-2xl z-50 pointer-events-none">
-                Type the interval number for minute charts (i.e. 5 if it's going to be a five minute chart). Or number plus letter for other intervals: S for 1 second chart (15S for 15 second chart, etc.), H (Hourly), D (Daily), W (Weekly), M (Monthly) intervals (i.e. D or 2H)
+                Type the interval number for minute charts (i.e. 5 for a 5 minute chart). Or number plus letter for other intervals: S for seconds (15S), H (Hourly), D (Daily), W (Weekly), M (Monthly), or R for Range bars (20R, 40R — Level 2 tick feeds only).
                 {/* Arrow pointing down */}
                 <div className="absolute top-full left-1/2 -translate-x-1/2 w-0 h-0 border-x-4 border-x-transparent border-t-4 border-t-[#2a2e39]" />
               </div>

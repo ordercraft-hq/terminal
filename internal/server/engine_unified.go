@@ -358,6 +358,11 @@ func (u *UnifiedIndicatorEngine) resolveScriptConfig(ctx context.Context, cfg wi
 	return resolvedScript{isScript: hasScriptPrefix, perms: perms}
 }
 
+func isClientPrimitiveIndicator(indicatorID string) bool {
+	cleanID := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(indicatorID), "wickra."))
+	return cleanID == "kzp" || cleanID == "footprint_imbalance_chart" || cleanID == "fvg_ifvg" || cleanID == "big_trades"
+}
+
 // isScriptConfig determines whether an indicator configuration represents an OrderScript script.
 func (u *UnifiedIndicatorEngine) isScriptConfig(ctx context.Context, cfg wickra.EvalIndicatorInstance) bool {
 	return u.resolveScriptConfig(ctx, cfg).isScript
@@ -376,8 +381,17 @@ func (u *UnifiedIndicatorEngine) Evaluate(ctx context.Context, candles []wickra.
 
 	var wasmConfigs []wickra.EvalIndicatorInstance
 	var scriptConfigs []resolvedConfig
+	resultsMap := make(map[string]wickra.EvalResult, len(configs))
 
 	for _, cfg := range configs {
+		if isClientPrimitiveIndicator(cfg.IndicatorID) {
+			resultsMap[cfg.InstanceID] = wickra.EvalResult{
+				InstanceID:  cfg.InstanceID,
+				IndicatorID: cfg.IndicatorID,
+				Plots:       make(map[string][]wickra.SeriesPoint),
+			}
+			continue
+		}
 		resScript := u.resolveScriptConfig(ctx, cfg)
 		if resScript.isScript {
 			scriptConfigs = append(scriptConfigs, resolvedConfig{cfg: cfg, script: resScript})
@@ -385,8 +399,6 @@ func (u *UnifiedIndicatorEngine) Evaluate(ctx context.Context, candles []wickra.
 			wasmConfigs = append(wasmConfigs, cfg)
 		}
 	}
-
-	resultsMap := make(map[string]wickra.EvalResult, len(configs))
 
 	u.mu.RLock()
 	wasm := u.wasmEngine
@@ -498,6 +510,9 @@ func (u *UnifiedIndicatorEngine) CreateSession(ctx context.Context, symbol, reso
 	var scriptConfigs []wickra.EvalIndicatorInstance
 
 	for _, cfg := range configs {
+		if isClientPrimitiveIndicator(cfg.IndicatorID) {
+			continue
+		}
 		if u.isScriptConfig(ctx, cfg) {
 			scriptConfigs = append(scriptConfigs, cfg)
 		} else {

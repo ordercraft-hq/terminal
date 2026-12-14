@@ -59,6 +59,7 @@ import {
   computeReconnectDelayMs,
   type Candle,
   type IndicatorStreamUpdate,
+  type TickData,
 } from './client.ts';
 
 let totalTests = 0;
@@ -192,6 +193,109 @@ async function runTests(): Promise<void> {
     assert(indWs.closedCount === 1, 'Closes /ws/indicators socket when last subscriber unsubscribes');
   }
 
+  console.log('\n--- 4. /ws RAW TRADE TICK STREAMING (NON-COALESCING) ---');
+  {
+    MockWebSocket.instances = [];
+    MockWebSocket.sentFrames = [];
+    const client = new TransportClient();
+
+    const receivedTicks: TickData[] = [];
+    const unsub = client.subscribeTicks('BINANCE:BTCUSDT', (tick) => {
+      receivedTicks.push(tick);
+    });
+
+    assert(MockWebSocket.instances.length === 1, 'Creates 1 WebSocket for /ws tick subscription');
+    const ws = MockWebSocket.instances[0];
+    ws.simulateOpen();
+
+    const subFrames = MockWebSocket.sentFrames.filter((f) => f.data.includes('subscribe_ticks'));
+    assert(
+      subFrames.length === 1 && subFrames[0].data.includes('BINANCE:BTCUSDT'),
+      'Sends subscribe_ticks frame on open'
+    );
+
+    ws.simulateMessage({
+      type: 'tick',
+      symbol: 'BINANCE:BTCUSDT',
+      tick: { time: 1700000000, time_nano: 1700000000100000000, price: 50000, volume: 12, side: 'buy', order_id: 'o1' },
+    });
+    ws.simulateMessage({
+      type: 'tick',
+      symbol: 'BINANCE:BTCUSDT',
+      tick: { time: 1700000000, time_nano: 1700000000102000000, price: 50000, volume: 18, side: 'buy', order_id: 'o2' },
+    });
+    ws.simulateMessage({
+      type: 'tick',
+      symbol: 'BINANCE:BTCUSDT',
+      tick: { time: 1700000000, time_nano: 1700000000102000000, price: 49999.5, volume: 30, side: 'sell', order_id: 'o3' },
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert(receivedTicks.length === 3, `Preserves all 3 raw ticks without coalescing (got ${receivedTicks.length})`);
+    assert(receivedTicks[0]?.volume === 12 && receivedTicks[1]?.volume === 18 && receivedTicks[2]?.side === 'sell', 'Preserves order and payload fields of buffered ticks');
+
+    unsub();
+    const unsubFrames = MockWebSocket.sentFrames.filter((f) => f.data.includes('unsubscribe_ticks'));
+    assert(
+      unsubFrames.length === 1 && unsubFrames[0].data.includes('BINANCE:BTCUSDT'),
+      'Sends unsubscribe_ticks frame on unsubscribe'
+    );
+    assert(ws.closedCount === 1, 'Closes /ws cleanly when last tick subscriber unsubscribes');
+  }
+
+  console.log('\n--- 5. /ws OPT-IN FOOTPRINT & RAW NON-COALESCING DEPTH STREAMING ---');
+  {
+    MockWebSocket.instances = [];
+    MockWebSocket.sentFrames = [];
+    const client = new TransportClient();
+
+    const fpReceived: unknown[] = [];
+    const depthReceived: number[] = [];
+    const unsubFp = client.subscribeFootprint('DATABRIDGE:ENQZ26', '5m', (fp) => {
+      fpReceived.push(fp);
+    });
+    const unsubDepth = client.subscribeDepth('DATABRIDGE:ENQZ26', (d) => {
+      depthReceived.push(d.time_ms ?? d.time);
+    });
+
+    const ws = MockWebSocket.instances[0];
+    ws.simulateOpen();
+
+    const subFpFrames = MockWebSocket.sentFrames.filter((f) => f.data.includes('"subscribe_footprint"'));
+    const subCandleFrames = MockWebSocket.sentFrames.filter((f) => f.data.includes('"subscribe"'));
+    assert(subFpFrames.length === 1 && subFpFrames[0].data.includes('DATABRIDGE:ENQZ26'), 'Sends explicit subscribe_footprint action');
+    assert(subCandleFrames.length === 0, 'Does not conflate subscribeFootprint with plain candle subscribe');
+
+    ws.simulateMessage({
+      type: 'depth',
+      symbol: 'DATABRIDGE:ENQZ26',
+      depth: { symbol: 'DATABRIDGE:ENQZ26', time: 1700000001, time_ms: 1700000001100, bids: [{ price: 26600, size: 5 }], asks: [] },
+    });
+    ws.simulateMessage({
+      type: 'depth',
+      symbol: 'DATABRIDGE:ENQZ26',
+      depth: { symbol: 'DATABRIDGE:ENQZ26', time: 1700000001, time_ms: 1700000001250, bids: [{ price: 26600.25, size: 7 }], asks: [] },
+    });
+    ws.simulateMessage({
+      type: 'footprint',
+      symbol: 'DATABRIDGE:ENQZ26',
+      resolution: '5m',
+      footprint: { time: 1700000000, open: 26600, high: 26601, low: 26599, close: 26600.5, total_volume: 12, levels: [] },
+    });
+
+    assert(depthReceived.length === 2 && depthReceived[0] === 1700000001100 && depthReceived[1] === 1700000001250, `Delivers all raw L2 depth snapshots immediately without dropping intermediate frames (got ${depthReceived.length})`);
+
+    await new Promise((r) => setTimeout(r, 10));
+    assert(fpReceived.length === 1, 'Delivers footprint update when subscribeFootprint is active');
+
+    unsubFp();
+    const unsubFpFrames = MockWebSocket.sentFrames.filter((f) => f.data.includes('"unsubscribe_footprint"'));
+    assert(unsubFpFrames.length === 1, 'Sends explicit unsubscribe_footprint action');
+
+    unsubDepth();
+    assert(ws.closedCount === 1, 'Closes /ws cleanly when footprint and depth unsubscribe');
+  }
   console.log('\n========================================');
   console.log(`TOTAL TESTS: ${totalTests}`);
   console.log(`PASSED: ${passedTests}`);

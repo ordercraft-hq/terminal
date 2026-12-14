@@ -12,11 +12,64 @@ import type {
 import {
   LineSeries,
   HistogramSeries,
+  CandlestickSeries,
   LineType,
   LineStyle,
 } from 'lightweight-charts';
 import { BandFillPrimitive, type BandPoint } from './primitives/BandFillPrimitive';
+import { sanitizeOrderedCandles } from '../components/ChartPane/liveCandleMerge';
+import { computeCvdOhlcBars, type CvdIntraBarDeltaExtrema } from './primitives/cvdBars';
 import { FootprintPrimitive, type FootprintBar } from './primitives/FootprintPrimitive';
+import {
+  KzpPrimitive,
+  DEFAULT_KZP_OPTIONS,
+  ingestKzpSymbolHistory,
+  type KzpOptions,
+  type KzpLineStyle,
+  type KzpPivotLabelPos,
+  type KzpExtendPivots,
+  type KzpFromSessions,
+  type KzpCorner,
+  type KzpTableSize,
+  type KzpRangeMeasurement,
+  type KzpHistoryScope,
+  type KzpDowYLoc,
+  type KzpDowXLoc,
+  type KzpLabelSize,
+} from './primitives/KzpPrimitive';
+import {
+  FootprintImbalanceChartPrimitive,
+  DEFAULT_FOOTPRINT_IMBALANCE_CHART_OPTIONS,
+  type FootprintImbalanceChartOptions,
+  type FpIntersectionMode,
+  type FpStartAlignment,
+} from './primitives/FootprintImbalanceChartPrimitive';
+import {
+  FvgIfvgPrimitive,
+  DEFAULT_FVG_IFVG_OPTIONS,
+  type FvgIfvgOptions,
+} from './primitives/FvgIfvgPrimitive';
+import { isChartTypeSupported } from '../utils/chartTypeSupport';
+import {
+  BigTradesPrimitive,
+  DEFAULT_BIG_TRADES_OPTIONS,
+  normalizeOutlineChoice,
+  type BigTradesOptions,
+} from './primitives/BigTradesPrimitive';
+import {
+  VpVwapLevelsPrimitive,
+  DEFAULT_VP_VWAP_LEVELS_OPTIONS,
+  ingestVpVwapSymbolHistory,
+  type VpVwapLevelsOptions,
+  type VpLineStyle,
+  type VpVwapSource,
+  type VpBandsCalcMode,
+  type VpNodeSensitivity,
+  type VpLabelPosition,
+  type VpLabelSize,
+  type VpHtfResolution,
+  type VpVwapSessionsScope,
+} from './primitives/VpVwapLevelsPrimitive';
 import {
   DiscontinuousLinePaneView,
   type DiscontinuousLineSeriesApi,
@@ -28,17 +81,51 @@ import type {
   IndicatorPlotStyle,
   IndicatorBandStyle,
 } from './types';
-import { INDICATOR_REGISTRY } from './registry';
+import {
+  INDICATOR_REGISTRY,
+  isKzpIndicator,
+  isCvdIndicator,
+  isFootprintImbalanceChartIndicator,
+  isFvgIfvgIndicator,
+  isBigTradesIndicator,
+  isVpVwapLevelsIndicator,
+} from './registry';
+export {
+  isKzpIndicator,
+  isCvdIndicator,
+  isFootprintImbalanceChartIndicator,
+  isFvgIfvgIndicator,
+  isBigTradesIndicator,
+  isVpVwapLevelsIndicator,
+};
 import { normalizeIndicatorId } from './migration';
 import {
   transport,
   type Candle,
   type IndicatorEvalResponsePayload,
   type IndicatorStreamUpdate,
+  type TickData,
 } from '../transport/client';
 import type { ChartVisualSettings } from '../store/syncStore';
 
 const MAX_CACHED_CANDLES = 5000;
+const KZP_HYDRATE_TTL_MS = 5 * 60 * 1000;
+
+interface KzpHydrationEntry {
+  last15mAt: number;
+  last1hAt: number;
+  inflight15m?: Promise<void>;
+  inflight1h?: Promise<void>;
+}
+
+const KZP_HYDRATION_STATE = new Map<string, KzpHydrationEntry>();
+
+interface VpHydrationEntry {
+  lastFetchedAtByRes: Record<string, number>;
+  inflightByRes: Record<string, Promise<void> | undefined>;
+}
+
+const VP_HYDRATION_STATE = new Map<string, VpHydrationEntry>();
 
 function isIndicatorVisibleOnTimeframe(ind: IndicatorInstance, timeframe: string): boolean {
   const vis = ind.visibility;
@@ -108,6 +195,20 @@ export interface ManagedIndicatorEntry {
   bands: Map<string, BandFillPrimitive>;
   bandAttachedSeries?: Map<string, ISeriesApi<SeriesType, Time>>;
   footprints: Map<string, FootprintPrimitive>;
+  heatmapCandlesSig?: string;
+  optionsCandlesSig?: string;
+  kzp: Map<string, KzpPrimitive>;
+  kzpCandlesSig?: string;
+  cvdIntraBarExtrema?: Map<number, CvdIntraBarDeltaExtrema>;
+  cvdCandlesSig?: string;
+  footprintImbalance: Map<string, FootprintImbalanceChartPrimitive>;
+  fpImbCandlesSig?: string;
+  fvgIfvg: Map<string, FvgIfvgPrimitive>;
+  fvgIfvgCandlesSig?: string;
+  bigTrades: Map<string, BigTradesPrimitive>;
+  bigTradesCandlesSig?: string;
+  vpVwapLevels: Map<string, VpVwapLevelsPrimitive>;
+  vpVwapCandlesSig?: string;
   priceLines: IPriceLine[];
   latestValues: Record<string, number | null>;
   cachedPlots: Record<string, IndicatorPlotDataPoint[]>;
@@ -164,6 +265,10 @@ export class UniversalIndicatorConnector {
   private evalEpoch = 0;
   private hudUpdateTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingHudUpdate = false;
+  private footprintMap: Map<number, FootprintBar> = new Map();
+  private historicalTicks: TickData[] = [];
+  private pricePrecision = 2;
+  private tickSize = 0.25;
 
   constructor(
     chart: IChartApiBase<Time>,
@@ -195,6 +300,169 @@ export class UniversalIndicatorConnector {
       }
       this.activeStreamSubKey = '';
       this.lastEvalCandlesSig = '';
+      this.clearOrderflowData();
+      if (symbolChanged) {
+        for (const entry of this.managed.values()) {
+          const hasL2 = isChartTypeSupported(this.symbol, 'footprint').supported;
+          for (const fvg of entry.fvgIfvg.values()) {
+            fvg.updateOptions({ symbol: this.symbol, tickSize: this.tickSize, hasL2Data: hasL2 });
+          }
+        }
+      }
+      for (const entry of this.managed.values()) {
+        for (const kzp of entry.kzp.values()) {
+          kzp.updateOptions({ symbol: this.symbol, resolution: this.resolution });
+        }
+        for (const vp of entry.vpVwapLevels.values()) {
+          vp.updateOptions({ symbol: this.symbol, resolution: this.resolution, tickSize: this.tickSize });
+        }
+      }
+    }
+  }
+
+  public setTickSize(tickSize: number): void {
+    const clean = Number.isFinite(tickSize) && tickSize > 0 ? tickSize : 0.25;
+    if (this.tickSize === clean) return;
+    this.tickSize = clean;
+    for (const entry of this.managed.values()) {
+      for (const fpImb of entry.footprintImbalance.values()) {
+        fpImb.updateOptions({ tickSize: clean });
+      }
+      for (const fvg of entry.fvgIfvg.values()) {
+        fvg.updateOptions({ tickSize: clean });
+      }
+      for (const bt of entry.bigTrades.values()) {
+        bt.updateOptions({ tickSize: clean });
+      }
+      for (const vp of entry.vpVwapLevels.values()) {
+        vp.updateOptions({ tickSize: clean });
+      }
+    }
+  }
+
+
+  public hasKzp(): boolean {
+    return this.currentIndicators.some((i) => isKzpIndicator(i.type));
+  }
+
+
+  public hasFootprintImbalance(): boolean {
+    return this.currentIndicators.some((i) => isFootprintImbalanceChartIndicator(i.type));
+  }
+
+
+  public hasFvgIfvg(): boolean {
+    return this.currentIndicators.some((i) => isFvgIfvgIndicator(i.type));
+  }
+
+  public hasFvgIfvgOrderflow(): boolean {
+    if (!isChartTypeSupported(this.symbol, 'footprint').supported) return false;
+    return this.currentIndicators.some(
+      (i) => isFvgIfvgIndicator(i.type) && i.inputs?.orderflowConfluence === true
+    );
+  }
+
+  public hasBigTrades(): boolean {
+    return this.currentIndicators.some((i) => isBigTradesIndicator(i.type));
+  }
+
+  public hasVpVwapLevels(): boolean {
+    return this.currentIndicators.some((i) => isVpVwapLevelsIndicator(i.type));
+  }
+
+  public setHistoricalTicks(ticks: readonly TickData[]): void {
+    this.historicalTicks = ticks ? ticks.slice() : [];
+    for (const entry of this.managed.values()) {
+      for (const bt of entry.bigTrades.values()) {
+        bt.setHistoricalTicks(this.historicalTicks);
+      }
+    }
+  }
+
+  public processRealtimeTick(tick: TickData): void {
+    for (const entry of this.managed.values()) {
+      for (const bt of entry.bigTrades.values()) {
+        bt.processRealtimeTick(tick);
+      }
+    }
+  }
+
+  public setPricePrecision(precision: number): void {
+    const clean = Number.isFinite(precision) ? Math.max(0, Math.min(8, Math.round(precision))) : 2;
+    if (this.pricePrecision === clean) return;
+    this.pricePrecision = clean;
+  }
+
+
+
+
+  private syncCvdSeriesData(entry: ManagedIndicatorEntry, candles: readonly Candle[]): void {
+    if (!candles || candles.length === 0) return;
+    if (!entry.cvdIntraBarExtrema) {
+      entry.cvdIntraBarExtrema = new Map();
+    }
+    const cvdBars = computeCvdOhlcBars(candles, this.footprintMap, entry.cvdIntraBarExtrema);
+    if (cvdBars.length === 0) return;
+    const lastClose = cvdBars[cvdBars.length - 1].close;
+    for (const [plotId, seriesApi] of entry.series.entries()) {
+      try {
+        seriesApi.setData(cvdBars);
+      } catch {}
+      entry.latestValues[plotId] = lastClose;
+      entry.cachedPlots[plotId] = cvdBars.map((b) => ({
+        time: Number(b.time),
+        value: b.close,
+      }));
+    }
+  }
+
+  public setFootprintBars(bars: readonly FootprintBar[]): void {
+    if (!bars || bars.length === 0) return;
+    for (let i = 0; i < bars.length; i++) {
+      this.footprintMap.set(bars[i].time, bars[i]);
+    }
+    for (const entry of this.managed.values()) {
+      for (const fpImb of entry.footprintImbalance.values()) {
+        fpImb.setFootprintBars(bars);
+      }
+      for (const fvg of entry.fvgIfvg.values()) {
+        fvg.setFootprintBars(bars);
+      }
+      if (isCvdIndicator(entry.indicatorId) && this.lastCandles.length > 0) {
+        this.syncCvdSeriesData(entry, this.lastCandles);
+      }
+    }
+  }
+
+  public upsertFootprintBar(bar: FootprintBar): void {
+    this.footprintMap.set(bar.time, bar);
+    for (const entry of this.managed.values()) {
+      for (const fpImb of entry.footprintImbalance.values()) {
+        fpImb.upsertFootprintBar(bar);
+      }
+      for (const fvg of entry.fvgIfvg.values()) {
+        fvg.upsertFootprintBar(bar);
+      }
+      if (isCvdIndicator(entry.indicatorId) && this.lastCandles.length > 0) {
+        this.syncCvdSeriesData(entry, this.lastCandles);
+      }
+    }
+  }
+
+
+  public clearOrderflowData(): void {
+    this.footprintMap.clear();
+    this.historicalTicks = [];
+    for (const entry of this.managed.values()) {
+      for (const fpImb of entry.footprintImbalance.values()) {
+        fpImb.clearOrderflowData();
+      }
+      for (const fvg of entry.fvgIfvg.values()) {
+        fvg.clearOrderflowData();
+      }
+      for (const bt of entry.bigTrades.values()) {
+        bt.clearTicks();
+      }
     }
   }
 
@@ -312,8 +580,10 @@ export class UniversalIndicatorConnector {
     if (this.isDestroyed || !this.chart) return;
 
     this.currentIndicators = [...indicators];
+    const cleanCandles = sanitizeOrderedCandles(candles);
+    candles = cleanCandles;
     this.lastCandles =
-      candles.length > MAX_CACHED_CANDLES ? candles.slice(-MAX_CACHED_CANDLES) : [...candles];
+      cleanCandles.length > MAX_CACHED_CANDLES ? cleanCandles.slice(-MAX_CACHED_CANDLES) : [...cleanCandles];
 
     // 1. Remove deleted indicators
     const currentIds = new Set(indicators.map((ind) => ind.id));
@@ -397,6 +667,11 @@ export class UniversalIndicatorConnector {
           bands: new Map(),
           bandAttachedSeries: new Map(),
           footprints: new Map(),
+          kzp: new Map(),
+          footprintImbalance: new Map(),
+          fvgIfvg: new Map(),
+          bigTrades: new Map(),
+          vpVwapLevels: new Map(),
           priceLines: [],
           latestValues: {},
           cachedPlots: {},
@@ -532,6 +807,348 @@ export class UniversalIndicatorConnector {
     return provider;
   }
 
+
+
+  private mapVpVwapLevelsOptions(
+    ind: IndicatorInstance,
+    visible: boolean
+  ): Partial<VpVwapLevelsOptions> {
+    const inp = ind.inputs || {};
+    const strVal = (k: string, def: string) =>
+      typeof inp[k] === 'string' && String(inp[k]).trim() !== '' ? String(inp[k]) : def;
+    const numVal = (k: string, def: number) => {
+      const n = Number(inp[k]);
+      return inp[k] !== undefined && inp[k] !== null && inp[k] !== '' && Number.isFinite(n) ? n : def;
+    };
+    const boolVal = (k: string, def: boolean) =>
+      typeof inp[k] === 'boolean' ? Boolean(inp[k]) : def;
+
+    return {
+      visible,
+      symbol: this.symbol,
+      resolution: this.resolution,
+      tickSize: this.tickSize,
+
+      htfResolution: strVal('htfResolution', DEFAULT_VP_VWAP_LEVELS_OPTIONS.htfResolution) as VpHtfResolution,
+      timezoneStr: strVal('timezoneStr', DEFAULT_VP_VWAP_LEVELS_OPTIONS.timezoneStr),
+      ethSession: strVal('ethSession', DEFAULT_VP_VWAP_LEVELS_OPTIONS.ethSession),
+      rthSession: strVal('rthSession', DEFAULT_VP_VWAP_LEVELS_OPTIONS.rthSession),
+
+      showTodayEth: boolVal('showTodayEth', DEFAULT_VP_VWAP_LEVELS_OPTIONS.showTodayEth),
+      showTodayRth: boolVal('showTodayRth', DEFAULT_VP_VWAP_LEVELS_OPTIONS.showTodayRth),
+      showPrevRth: boolVal('showPrevRth', DEFAULT_VP_VWAP_LEVELS_OPTIONS.showPrevRth),
+      showPrevEth: boolVal('showPrevEth', DEFAULT_VP_VWAP_LEVELS_OPTIONS.showPrevEth),
+
+      todayEthColor: strVal('todayEthColor', DEFAULT_VP_VWAP_LEVELS_OPTIONS.todayEthColor),
+      todayRthColor: strVal('todayRthColor', DEFAULT_VP_VWAP_LEVELS_OPTIONS.todayRthColor),
+      prevRthColor: strVal('prevRthColor', DEFAULT_VP_VWAP_LEVELS_OPTIONS.prevRthColor),
+      prevEthColor: strVal('prevEthColor', DEFAULT_VP_VWAP_LEVELS_OPTIONS.prevEthColor),
+
+      vpRows: numVal('vpRows', DEFAULT_VP_VWAP_LEVELS_OPTIONS.vpRows),
+      valueAreaPct: numVal('valueAreaPct', DEFAULT_VP_VWAP_LEVELS_OPTIONS.valueAreaPct),
+      showPoc: boolVal('showPoc', DEFAULT_VP_VWAP_LEVELS_OPTIONS.showPoc),
+      showValVah: boolVal('showValVah', DEFAULT_VP_VWAP_LEVELS_OPTIONS.showValVah),
+      vpLineStyle: strVal('vpLineStyle', DEFAULT_VP_VWAP_LEVELS_OPTIONS.vpLineStyle) as VpLineStyle,
+      vpLineWidth: numVal('vpLineWidth', DEFAULT_VP_VWAP_LEVELS_OPTIONS.vpLineWidth),
+
+      showVwap: boolVal('showVwap', DEFAULT_VP_VWAP_LEVELS_OPTIONS.showVwap),
+      vwapSessions: strVal('vwapSessions', DEFAULT_VP_VWAP_LEVELS_OPTIONS.vwapSessions) as VpVwapSessionsScope,
+      vwapSource: strVal('vwapSource', DEFAULT_VP_VWAP_LEVELS_OPTIONS.vwapSource) as VpVwapSource,
+      bandsMode: strVal('bandsMode', DEFAULT_VP_VWAP_LEVELS_OPTIONS.bandsMode) as VpBandsCalcMode,
+      showBand1: boolVal('showBand1', DEFAULT_VP_VWAP_LEVELS_OPTIONS.showBand1),
+      bandMult1: numVal('bandMult1', DEFAULT_VP_VWAP_LEVELS_OPTIONS.bandMult1),
+      showBand2: boolVal('showBand2', DEFAULT_VP_VWAP_LEVELS_OPTIONS.showBand2),
+      bandMult2: numVal('bandMult2', DEFAULT_VP_VWAP_LEVELS_OPTIONS.bandMult2),
+      showBand3: boolVal('showBand3', DEFAULT_VP_VWAP_LEVELS_OPTIONS.showBand3),
+      bandMult3: numVal('bandMult3', DEFAULT_VP_VWAP_LEVELS_OPTIONS.bandMult3),
+      vwapLineStyle: strVal('vwapLineStyle', DEFAULT_VP_VWAP_LEVELS_OPTIONS.vwapLineStyle) as VpLineStyle,
+      vwapLineWidth: numVal('vwapLineWidth', DEFAULT_VP_VWAP_LEVELS_OPTIONS.vwapLineWidth),
+      bandsLineStyle: strVal('bandsLineStyle', DEFAULT_VP_VWAP_LEVELS_OPTIONS.bandsLineStyle) as VpLineStyle,
+      bandsLineWidth: numVal('bandsLineWidth', DEFAULT_VP_VWAP_LEVELS_OPTIONS.bandsLineWidth),
+
+      showHvnZones: boolVal('showHvnZones', DEFAULT_VP_VWAP_LEVELS_OPTIONS.showHvnZones),
+      showLvnZones: boolVal('showLvnZones', DEFAULT_VP_VWAP_LEVELS_OPTIONS.showLvnZones),
+      nodeSensitivity: strVal('nodeSensitivity', DEFAULT_VP_VWAP_LEVELS_OPTIONS.nodeSensitivity) as VpNodeSensitivity,
+      maxNodesPerProfile: numVal('maxNodesPerProfile', DEFAULT_VP_VWAP_LEVELS_OPTIONS.maxNodesPerProfile),
+      hvnFillColor: strVal('hvnFillColor', DEFAULT_VP_VWAP_LEVELS_OPTIONS.hvnFillColor),
+      lvnFillColor: strVal('lvnFillColor', DEFAULT_VP_VWAP_LEVELS_OPTIONS.lvnFillColor),
+
+      extendRight: boolVal('extendRight', DEFAULT_VP_VWAP_LEVELS_OPTIONS.extendRight),
+      untilMitigated: boolVal('untilMitigated', DEFAULT_VP_VWAP_LEVELS_OPTIONS.untilMitigated),
+      showLabels: boolVal('showLabels', DEFAULT_VP_VWAP_LEVELS_OPTIONS.showLabels),
+      showPricesInLabels: boolVal('showPricesInLabels', DEFAULT_VP_VWAP_LEVELS_OPTIONS.showPricesInLabels),
+      labelPosition: strVal('labelPosition', DEFAULT_VP_VWAP_LEVELS_OPTIONS.labelPosition) as VpLabelPosition,
+      labelSize: strVal('labelSize', DEFAULT_VP_VWAP_LEVELS_OPTIONS.labelSize) as VpLabelSize,
+    };
+  }
+
+  private mapKzpOptions(
+    ind: IndicatorInstance,
+    visible: boolean
+  ): Partial<KzpOptions> {
+    const inp = ind.inputs || {};
+    const strVal = (k: string, def: string) =>
+      typeof inp[k] === 'string' && String(inp[k]).trim() !== '' ? String(inp[k]) : def;
+    const rawStrVal = (k: string, def: string) =>
+      typeof inp[k] === 'string' ? String(inp[k]) : def;
+    const numVal = (k: string, def: number) => {
+      const n = Number(inp[k]);
+      return inp[k] !== undefined && inp[k] !== null && inp[k] !== '' && Number.isFinite(n) ? n : def;
+    };
+    const boolVal = (k: string, def: boolean) =>
+      typeof inp[k] === 'boolean' ? Boolean(inp[k]) : def;
+
+    return {
+      visible,
+      symbol: this.symbol,
+      resolution: this.resolution,
+
+      showBoxes: boolVal('showBoxes', DEFAULT_KZP_OPTIONS.showBoxes),
+      sessionLimit: numVal('sessionLimit', DEFAULT_KZP_OPTIONS.sessionLimit),
+      useKz1: boolVal('useKz1', DEFAULT_KZP_OPTIONS.useKz1),
+      kz1Color: strVal('kz1Color', DEFAULT_KZP_OPTIONS.kz1Color),
+      kz1Title: strVal('kz1Title', DEFAULT_KZP_OPTIONS.kz1Title),
+      kz1Session: strVal('kz1Session', DEFAULT_KZP_OPTIONS.kz1Session),
+      useKz2: boolVal('useKz2', DEFAULT_KZP_OPTIONS.useKz2),
+      kz2Color: strVal('kz2Color', DEFAULT_KZP_OPTIONS.kz2Color),
+      kz2Title: strVal('kz2Title', DEFAULT_KZP_OPTIONS.kz2Title),
+      kz2Session: strVal('kz2Session', DEFAULT_KZP_OPTIONS.kz2Session),
+      useKz3: boolVal('useKz3', DEFAULT_KZP_OPTIONS.useKz3),
+      kz3Color: strVal('kz3Color', DEFAULT_KZP_OPTIONS.kz3Color),
+      kz3Title: strVal('kz3Title', DEFAULT_KZP_OPTIONS.kz3Title),
+      kz3Session: strVal('kz3Session', DEFAULT_KZP_OPTIONS.kz3Session),
+      useKz4: boolVal('useKz4', DEFAULT_KZP_OPTIONS.useKz4),
+      kz4Color: strVal('kz4Color', DEFAULT_KZP_OPTIONS.kz4Color),
+      kz4Title: strVal('kz4Title', DEFAULT_KZP_OPTIONS.kz4Title),
+      kz4Session: strVal('kz4Session', DEFAULT_KZP_OPTIONS.kz4Session),
+      useKz5: boolVal('useKz5', DEFAULT_KZP_OPTIONS.useKz5),
+      kz5Color: strVal('kz5Color', DEFAULT_KZP_OPTIONS.kz5Color),
+      kz5Title: strVal('kz5Title', DEFAULT_KZP_OPTIONS.kz5Title),
+      kz5Session: strVal('kz5Session', DEFAULT_KZP_OPTIONS.kz5Session),
+      useKz6: boolVal('useKz6', DEFAULT_KZP_OPTIONS.useKz6),
+      kz6Color: strVal('kz6Color', DEFAULT_KZP_OPTIONS.kz6Color),
+      kz6Title: strVal('kz6Title', DEFAULT_KZP_OPTIONS.kz6Title),
+      kz6Session: strVal('kz6Session', DEFAULT_KZP_OPTIONS.kz6Session),
+
+      showPivots: boolVal('showPivots', DEFAULT_KZP_OPTIONS.showPivots),
+      pivotStyle: strVal('pivotStyle', DEFAULT_KZP_OPTIONS.pivotStyle) as KzpLineStyle,
+      pivotLineWidth: numVal('pivotLineWidth', DEFAULT_KZP_OPTIONS.pivotLineWidth),
+      showMidpoints: boolVal('showMidpoints', DEFAULT_KZP_OPTIONS.showMidpoints),
+      midpointStyle: strVal('midpointStyle', DEFAULT_KZP_OPTIONS.midpointStyle) as KzpLineStyle,
+      midpointLineWidth: numVal('midpointLineWidth', DEFAULT_KZP_OPTIONS.midpointLineWidth),
+      showPivotLabels: boolVal('showPivotLabels', DEFAULT_KZP_OPTIONS.showPivotLabels),
+      pivotLabelPosition: strVal('pivotLabelPosition', DEFAULT_KZP_OPTIONS.pivotLabelPosition) as KzpPivotLabelPos,
+      alertBrokenPivots: boolVal('alertBrokenPivots', DEFAULT_KZP_OPTIONS.alertBrokenPivots),
+      extendPivots: strVal('extendPivots', DEFAULT_KZP_OPTIONS.extendPivots) as KzpExtendPivots,
+      fromWhichSessions: strVal('fromWhichSessions', DEFAULT_KZP_OPTIONS.fromWhichSessions) as KzpFromSessions,
+
+      showDataTable: boolVal('showDataTable', DEFAULT_KZP_OPTIONS.showDataTable),
+      dataTablePosition: strVal('dataTablePosition', DEFAULT_KZP_OPTIONS.dataTablePosition) as KzpCorner,
+      dataTableSize: strVal('dataTableSize', DEFAULT_KZP_OPTIONS.dataTableSize) as KzpTableSize,
+      showPivotStats: boolVal('showPivotStats', DEFAULT_KZP_OPTIONS.showPivotStats),
+      showRangeLevelStats: boolVal('showRangeLevelStats', DEFAULT_KZP_OPTIONS.showRangeLevelStats),
+      showDwmStats: boolVal('showDwmStats', DEFAULT_KZP_OPTIONS.showDwmStats),
+      dataLookback: numVal('dataLookback', DEFAULT_KZP_OPTIONS.dataLookback),
+      rangeMeasurement: strVal('rangeMeasurement', DEFAULT_KZP_OPTIONS.rangeMeasurement) as KzpRangeMeasurement,
+      showRangeLevels: boolVal('showRangeLevels', DEFAULT_KZP_OPTIONS.showRangeLevels),
+      rangeLevelsInput: rawStrVal('rangeLevelsInput', DEFAULT_KZP_OPTIONS.rangeLevelsInput),
+      rangeLevelStyle: strVal('rangeLevelStyle', DEFAULT_KZP_OPTIONS.rangeLevelStyle) as KzpLineStyle,
+      rangeLevelWidth: numVal('rangeLevelWidth', DEFAULT_KZP_OPTIONS.rangeLevelWidth),
+
+      dwmHistory: strVal('dwmHistory', DEFAULT_KZP_OPTIONS.dwmHistory) as KzpHistoryScope,
+      alertHlBreak: boolVal('alertHlBreak', DEFAULT_KZP_OPTIONS.alertHlBreak),
+      showDOpen: boolVal('showDOpen', DEFAULT_KZP_OPTIONS.showDOpen),
+      showDHl: boolVal('showDHl', DEFAULT_KZP_OPTIONS.showDHl),
+      showDMid: boolVal('showDMid', DEFAULT_KZP_OPTIONS.showDMid),
+      showDSep: boolVal('showDSep', DEFAULT_KZP_OPTIONS.showDSep),
+      dColor: strVal('dColor', DEFAULT_KZP_OPTIONS.dColor),
+      showWOpen: boolVal('showWOpen', DEFAULT_KZP_OPTIONS.showWOpen),
+      showWHl: boolVal('showWHl', DEFAULT_KZP_OPTIONS.showWHl),
+      showWMid: boolVal('showWMid', DEFAULT_KZP_OPTIONS.showWMid),
+      showWSep: boolVal('showWSep', DEFAULT_KZP_OPTIONS.showWSep),
+      wColor: strVal('wColor', DEFAULT_KZP_OPTIONS.wColor),
+      showMOpen: boolVal('showMOpen', DEFAULT_KZP_OPTIONS.showMOpen),
+      showMHl: boolVal('showMHl', DEFAULT_KZP_OPTIONS.showMHl),
+      showMMid: boolVal('showMMid', DEFAULT_KZP_OPTIONS.showMMid),
+      showMSep: boolVal('showMSep', DEFAULT_KZP_OPTIONS.showMSep),
+      mColor: strVal('mColor', DEFAULT_KZP_OPTIONS.mColor),
+      htfStyle: strVal('htfStyle', DEFAULT_KZP_OPTIONS.htfStyle) as KzpLineStyle,
+      htfWidth: numVal('htfWidth', DEFAULT_KZP_OPTIONS.htfWidth),
+      showDowLabels: boolVal('showDowLabels', DEFAULT_KZP_OPTIONS.showDowLabels),
+      dowYLoc: strVal('dowYLoc', DEFAULT_KZP_OPTIONS.dowYLoc) as KzpDowYLoc,
+      dowXLoc: strVal('dowXLoc', DEFAULT_KZP_OPTIONS.dowXLoc) as KzpDowXLoc,
+      hideWeekendLabels: boolVal('hideWeekendLabels', DEFAULT_KZP_OPTIONS.hideWeekendLabels),
+
+      showOpeningPrices: boolVal('showOpeningPrices', DEFAULT_KZP_OPTIONS.showOpeningPrices),
+      openPricesHistory: strVal('openPricesHistory', DEFAULT_KZP_OPTIONS.openPricesHistory) as KzpHistoryScope,
+      openPricesInput: rawStrVal('openPricesInput', DEFAULT_KZP_OPTIONS.openPricesInput),
+      openPricesStyle: strVal('openPricesStyle', DEFAULT_KZP_OPTIONS.openPricesStyle) as KzpLineStyle,
+      openPricesWidth: numVal('openPricesWidth', DEFAULT_KZP_OPTIONS.openPricesWidth),
+      defOpenPriceColor: strVal('defOpenPriceColor', DEFAULT_KZP_OPTIONS.defOpenPriceColor),
+
+      showTimestamps: boolVal('showTimestamps', DEFAULT_KZP_OPTIONS.showTimestamps),
+      timestampsHistory: strVal('timestampsHistory', DEFAULT_KZP_OPTIONS.timestampsHistory) as KzpHistoryScope,
+      timestampsInput: rawStrVal('timestampsInput', DEFAULT_KZP_OPTIONS.timestampsInput),
+      timestampsStyle: strVal('timestampsStyle', DEFAULT_KZP_OPTIONS.timestampsStyle) as KzpLineStyle,
+      timestampsWidth: numVal('timestampsWidth', DEFAULT_KZP_OPTIONS.timestampsWidth),
+      defTimestampColor: strVal('defTimestampColor', DEFAULT_KZP_OPTIONS.defTimestampColor),
+
+      useCutoff: boolVal('useCutoff', DEFAULT_KZP_OPTIONS.useCutoff),
+      cutoffSession: strVal('cutoffSession', DEFAULT_KZP_OPTIONS.cutoffSession),
+      timezoneStr: strVal('timezoneStr', DEFAULT_KZP_OPTIONS.timezoneStr),
+      labelSize: strVal('labelSize', DEFAULT_KZP_OPTIONS.labelSize) as KzpLabelSize,
+      timeframeLimitMinutes: numVal('timeframeLimitMinutes', DEFAULT_KZP_OPTIONS.timeframeLimitMinutes),
+    };
+  }
+
+
+  private mapFootprintImbalanceChartOptions(
+    ind: IndicatorInstance,
+    visible: boolean
+  ): Partial<FootprintImbalanceChartOptions> {
+    const inp = ind.inputs || {};
+    const strVal = (k: string, def: string) =>
+      typeof inp[k] === 'string' && String(inp[k]).trim() !== '' ? String(inp[k]) : def;
+    const numVal = (k: string, def: number) => {
+      const n = Number(inp[k]);
+      return inp[k] !== undefined && inp[k] !== null && inp[k] !== '' && Number.isFinite(n) ? n : def;
+    };
+    const boolVal = (k: string, def: boolean) =>
+      typeof inp[k] === 'boolean' ? Boolean(inp[k]) : def;
+
+    return {
+      visible,
+      tickSize: this.tickSize,
+      ratio1: numVal('ratio1', DEFAULT_FOOTPRINT_IMBALANCE_CHART_OPTIONS.ratio1),
+      ratio2: numVal('ratio2', DEFAULT_FOOTPRINT_IMBALANCE_CHART_OPTIONS.ratio2),
+      ratio3: numVal('ratio3', DEFAULT_FOOTPRINT_IMBALANCE_CHART_OPTIONS.ratio3),
+      minImbalanceVol: numVal('minImbalanceVol', DEFAULT_FOOTPRINT_IMBALANCE_CHART_OPTIONS.minImbalanceVol),
+      skipZeroValues: boolVal('skipZeroValues', DEFAULT_FOOTPRINT_IMBALANCE_CHART_OPTIONS.skipZeroValues),
+      showStacked: boolVal('showStacked', DEFAULT_FOOTPRINT_IMBALANCE_CHART_OPTIONS.showStacked),
+      minStackCount: numVal('minStackCount', DEFAULT_FOOTPRINT_IMBALANCE_CHART_OPTIONS.minStackCount),
+      intersectionMode: strVal(
+        'intersectionMode',
+        DEFAULT_FOOTPRINT_IMBALANCE_CHART_OPTIONS.intersectionMode
+      ) as FpIntersectionMode,
+      showMitigated: boolVal('showMitigated', DEFAULT_FOOTPRINT_IMBALANCE_CHART_OPTIONS.showMitigated),
+      drawZoneBorders: boolVal('drawZoneBorders', DEFAULT_FOOTPRINT_IMBALANCE_CHART_OPTIONS.drawZoneBorders),
+      minBarsLifetime: numVal('minBarsLifetime', DEFAULT_FOOTPRINT_IMBALANCE_CHART_OPTIONS.minBarsLifetime),
+      expandBars: numVal('expandBars', DEFAULT_FOOTPRINT_IMBALANCE_CHART_OPTIONS.expandBars),
+      startAlignment: strVal(
+        'startAlignment',
+        DEFAULT_FOOTPRINT_IMBALANCE_CHART_OPTIONS.startAlignment
+      ) as FpStartAlignment,
+      stackedSellFill: strVal('stackedSellFill', DEFAULT_FOOTPRINT_IMBALANCE_CHART_OPTIONS.stackedSellFill),
+      stackedSellBorder: strVal('stackedSellBorder', DEFAULT_FOOTPRINT_IMBALANCE_CHART_OPTIONS.stackedSellBorder),
+      stackedBuyFill: strVal('stackedBuyFill', DEFAULT_FOOTPRINT_IMBALANCE_CHART_OPTIONS.stackedBuyFill),
+      stackedBuyBorder: strVal('stackedBuyBorder', DEFAULT_FOOTPRINT_IMBALANCE_CHART_OPTIONS.stackedBuyBorder),
+      showSingles: boolVal('showSingles', DEFAULT_FOOTPRINT_IMBALANCE_CHART_OPTIONS.showSingles),
+      singleSellColor: strVal('singleSellColor', DEFAULT_FOOTPRINT_IMBALANCE_CHART_OPTIONS.singleSellColor),
+      singleBuyColor: strVal('singleBuyColor', DEFAULT_FOOTPRINT_IMBALANCE_CHART_OPTIONS.singleBuyColor),
+      priceStep: numVal('priceStep', DEFAULT_FOOTPRINT_IMBALANCE_CHART_OPTIONS.priceStep),
+      maxHistoryBars: numVal('maxHistoryBars', DEFAULT_FOOTPRINT_IMBALANCE_CHART_OPTIONS.maxHistoryBars),
+    };
+  }
+
+
+  private mapFvgIfvgOptions(
+    ind: IndicatorInstance,
+    visible: boolean
+  ): Partial<FvgIfvgOptions> {
+    const inp = ind.inputs || {};
+    const strVal = (k: string, def: string) =>
+      typeof inp[k] === 'string' && String(inp[k]).trim() !== '' ? String(inp[k]) : def;
+    const numVal = (k: string, def: number) => {
+      const n = Number(inp[k]);
+      return inp[k] !== undefined && inp[k] !== null && inp[k] !== '' && Number.isFinite(n) ? n : def;
+    };
+    const boolVal = (k: string, def: boolean) =>
+      typeof inp[k] === 'boolean' ? Boolean(inp[k]) : def;
+
+    const hasL2Data = isChartTypeSupported(this.symbol, 'footprint').supported;
+    const rawOf = boolVal('orderflowConfluence', DEFAULT_FVG_IFVG_OPTIONS.orderflowConfluence);
+
+    return {
+      visible,
+      symbol: this.symbol,
+      tickSize: this.tickSize,
+      hasL2Data,
+      showLastFvgs: numVal('showLastFvgs', DEFAULT_FVG_IFVG_OPTIONS.showLastFvgs),
+      lastFvgInPriceLeg:
+        typeof inp['lastFvgInPriceLeg'] === 'boolean'
+          ? Boolean(inp['lastFvgInPriceLeg'])
+          : boolVal('lastIfvgInPriceLeg', DEFAULT_FVG_IFVG_OPTIONS.lastFvgInPriceLeg),
+      orderflowConfluence: hasL2Data ? rawOf : false,
+      ratio1: numVal('ratio1', DEFAULT_FVG_IFVG_OPTIONS.ratio1),
+      ratio2: numVal('ratio2', DEFAULT_FVG_IFVG_OPTIONS.ratio2),
+      ratio3: numVal('ratio3', DEFAULT_FVG_IFVG_OPTIONS.ratio3),
+      minImbalanceVol: numVal('minImbalanceVol', DEFAULT_FVG_IFVG_OPTIONS.minImbalanceVol),
+      priceStep: numVal('priceStep', DEFAULT_FVG_IFVG_OPTIONS.priceStep),
+      skipZeroValues: boolVal('skipZeroValues', DEFAULT_FVG_IFVG_OPTIONS.skipZeroValues),
+      maxAge: numVal('maxAge', DEFAULT_FVG_IFVG_OPTIONS.maxAge),
+      bosLength: numVal('bosLength', DEFAULT_FVG_IFVG_OPTIONS.bosLength),
+      maxHistoryBars: numVal('maxHistoryBars', DEFAULT_FVG_IFVG_OPTIONS.maxHistoryBars),
+      showLastSignals: numVal('showLastSignals', DEFAULT_FVG_IFVG_OPTIONS.showLastSignals),
+      showEntrySignal: boolVal('showEntrySignal', DEFAULT_FVG_IFVG_OPTIONS.showEntrySignal),
+      riskAmount: numVal('riskAmount', DEFAULT_FVG_IFVG_OPTIONS.riskAmount),
+      pointValue: numVal('pointValue', DEFAULT_FVG_IFVG_OPTIONS.pointValue),
+      entryLineBars: numVal('entryLineBars', DEFAULT_FVG_IFVG_OPTIONS.entryLineBars),
+      entryLineColor: strVal('entryLineColor', DEFAULT_FVG_IFVG_OPTIONS.entryLineColor),
+      showStopLossLine: boolVal('showStopLossLine', DEFAULT_FVG_IFVG_OPTIONS.showStopLossLine),
+      showFvgZones: boolVal('showFvgZones', DEFAULT_FVG_IFVG_OPTIONS.showFvgZones),
+      bullFvgFillColor: strVal('bullFvgFillColor', DEFAULT_FVG_IFVG_OPTIONS.bullFvgFillColor),
+      bearFvgFillColor: strVal('bearFvgFillColor', DEFAULT_FVG_IFVG_OPTIONS.bearFvgFillColor),
+      showIfvgZones: boolVal('showIfvgZones', DEFAULT_FVG_IFVG_OPTIONS.showIfvgZones),
+      ifvgFillColor: strVal('ifvgFillColor', DEFAULT_FVG_IFVG_OPTIONS.ifvgFillColor),
+      showImbalanceMarkers: boolVal(
+        'showImbalanceMarkers',
+        DEFAULT_FVG_IFVG_OPTIONS.showImbalanceMarkers
+      ),
+      fontFamilyName: strVal('fontFamilyName', DEFAULT_FVG_IFVG_OPTIONS.fontFamilyName),
+    };
+  }
+
+  private mapBigTradesOptions(
+    ind: IndicatorInstance,
+    visible: boolean
+  ): Partial<BigTradesOptions> {
+    const inp = ind.inputs || {};
+    const strVal = (k: string, def: string) =>
+      typeof inp[k] === 'string' && String(inp[k]).trim() !== '' ? String(inp[k]) : def;
+    const numVal = (k: string, def: number) => {
+      const n = Number(inp[k]);
+      return inp[k] !== undefined && inp[k] !== null && inp[k] !== '' && Number.isFinite(n) ? n : def;
+    };
+    const boolVal = (k: string, def: boolean) =>
+      typeof inp[k] === 'boolean' ? Boolean(inp[k]) : def;
+
+    return {
+      visible,
+      tickSize: this.tickSize,
+      aggregatePeriodEnabled: boolVal('aggregatePeriodEnabled', DEFAULT_BIG_TRADES_OPTIONS.aggregatePeriodEnabled),
+      aggregatePeriodMs: numVal('aggregatePeriodMs', DEFAULT_BIG_TRADES_OPTIONS.aggregatePeriodMs),
+      aggregateByOrder: boolVal('aggregateByOrder', DEFAULT_BIG_TRADES_OPTIONS.aggregateByOrder),
+      outlineChoice: normalizeOutlineChoice(inp['outlineChoice'] ?? DEFAULT_BIG_TRADES_OPTIONS.outlineChoice),
+      maxCircleSize: numVal('maxCircleSize', DEFAULT_BIG_TRADES_OPTIONS.maxCircleSize),
+      minCircleSizeEnabled: boolVal('minCircleSizeEnabled', DEFAULT_BIG_TRADES_OPTIONS.minCircleSizeEnabled),
+      minCircleSize: numVal('minCircleSize', DEFAULT_BIG_TRADES_OPTIONS.minCircleSize),
+      maxSizeLimitEnabled: boolVal('maxSizeLimitEnabled', DEFAULT_BIG_TRADES_OPTIONS.maxSizeLimitEnabled),
+      maxSizeLimit: numVal('maxSizeLimit', DEFAULT_BIG_TRADES_OPTIONS.maxSizeLimit),
+      maxDaysEnabled: boolVal('maxDaysEnabled', DEFAULT_BIG_TRADES_OPTIONS.maxDaysEnabled),
+      maxDays: numVal('maxDays', DEFAULT_BIG_TRADES_OPTIONS.maxDays),
+      minTradeSize: numVal('minTradeSize', DEFAULT_BIG_TRADES_OPTIONS.minTradeSize),
+      askTextColor: strVal('askTextColor', DEFAULT_BIG_TRADES_OPTIONS.askTextColor),
+      askFillColor: strVal('askFillColor', DEFAULT_BIG_TRADES_OPTIONS.askFillColor),
+      askFontFamily: strVal('askFontFamily', DEFAULT_BIG_TRADES_OPTIONS.askFontFamily),
+      askFontSize: numVal('askFontSize', DEFAULT_BIG_TRADES_OPTIONS.askFontSize),
+      bidTextColor: strVal('bidTextColor', DEFAULT_BIG_TRADES_OPTIONS.bidTextColor),
+      bidFillColor: strVal('bidFillColor', DEFAULT_BIG_TRADES_OPTIONS.bidFillColor),
+      bidFontFamily: strVal('bidFontFamily', DEFAULT_BIG_TRADES_OPTIONS.bidFontFamily),
+      bidFontSize: numVal('bidFontSize', DEFAULT_BIG_TRADES_OPTIONS.bidFontSize),
+      opacityPercent: numVal('opacityPercent', DEFAULT_BIG_TRADES_OPTIONS.opacityPercent),
+    };
+  }
+
   private ensureIndicatorSeries(
     ind: IndicatorInstance,
     entry: ManagedIndicatorEntry,
@@ -551,15 +1168,308 @@ export class UniversalIndicatorConnector {
     };
 
     const tfVisible = isIndicatorVisibleOnTimeframe(ind, this.resolution);
+
+
+
+    if (isVpVwapLevelsIndicator(ind.type)) {
+      const plotId = 'vp_vwap';
+      const style = effectiveStyles[plotId];
+      const isVisible = ind.visible && tfVisible && (style ? style.visible !== false : true);
+      let hostSeries = entry.series.get(plotId);
+      if (!hostSeries) {
+        try {
+          hostSeries = this.chart.addSeries(
+            LineSeries,
+            {
+              color: 'rgba(0, 0, 0, 0)',
+              lineWidth: 1,
+              lineVisible: false,
+              pointMarkersVisible: false,
+              crosshairMarkerVisible: false,
+              priceScaleId: 'right',
+              visible: true,
+              lastValueVisible: false,
+              priceLineVisible: false,
+              autoscaleInfoProvider: () => null,
+            },
+            mainVIdx
+          );
+          entry.series.set(plotId, hostSeries);
+          if (this.lastCandles.length > 0) {
+            hostSeries.setData(
+              this.lastCandles.map((c) => ({ time: c.time as Time, value: c.close }))
+            );
+          }
+        } catch (err) {
+          console.warn('[UniversalIndicatorConnector] Failed to create VP VWAP host series:', err);
+        }
+      }
+
+      if (hostSeries) {
+        let vpPrim = entry.vpVwapLevels.get(plotId);
+        const vpOpts = this.mapVpVwapLevelsOptions(ind, isVisible);
+        if (!vpPrim) {
+          vpPrim = new VpVwapLevelsPrimitive(vpOpts);
+          try {
+            hostSeries.attachPrimitive(vpPrim);
+            entry.vpVwapLevels.set(plotId, vpPrim);
+            if (this.lastCandles.length > 0) {
+              vpPrim.setData(this.lastCandles);
+            }
+          } catch (err) {
+            console.warn('[UniversalIndicatorConnector] Failed to attach VpVwapLevelsPrimitive:', err);
+          }
+        } else {
+          vpPrim.updateOptions(vpOpts);
+        }
+        if (this.lastCandles.length > 0) {
+          void this.ensureVpVwapHistoryHydrated();
+        }
+      }
+      return;
+    }
+
+    if (isKzpIndicator(ind.type)) {
+      const plotId = 'kzp';
+      const style = effectiveStyles[plotId];
+      const isVisible = ind.visible && tfVisible && (style ? style.visible !== false : true);
+      let hostSeries = entry.series.get(plotId);
+      if (!hostSeries) {
+        try {
+          hostSeries = this.chart.addSeries(
+            LineSeries,
+            {
+              color: 'rgba(0, 0, 0, 0)',
+              lineWidth: 1,
+              lineVisible: false,
+              pointMarkersVisible: false,
+              crosshairMarkerVisible: false,
+              priceScaleId: 'right',
+              visible: true,
+              lastValueVisible: false,
+              priceLineVisible: false,
+              autoscaleInfoProvider: () => null,
+            },
+            mainVIdx
+          );
+          entry.series.set(plotId, hostSeries);
+          if (this.lastCandles.length > 0) {
+            hostSeries.setData(
+              this.lastCandles.map((c) => ({ time: c.time as Time, value: c.close }))
+            );
+          }
+        } catch (err) {
+          console.warn(`[UniversalIndicatorConnector] Failed to create KZP host series:`, err);
+        }
+      }
+
+      if (hostSeries) {
+        let kzpPrim = entry.kzp.get(plotId);
+        const kzpOpts = this.mapKzpOptions(ind, isVisible);
+        if (!kzpPrim) {
+          kzpPrim = new KzpPrimitive(kzpOpts);
+          try {
+            hostSeries.attachPrimitive(kzpPrim);
+            entry.kzp.set(plotId, kzpPrim);
+            if (this.lastCandles.length > 0) {
+              kzpPrim.setData(this.lastCandles);
+            }
+          } catch (err) {
+            console.warn('[UniversalIndicatorConnector] Failed to attach KzpPrimitive:', err);
+          }
+        } else {
+          kzpPrim.updateOptions(kzpOpts);
+        }
+        if (this.lastCandles.length > 0) {
+          void this.ensureKzpHistoryHydrated();
+        }
+      }
+      return;
+    }
+
+
+    if (isFootprintImbalanceChartIndicator(ind.type)) {
+      const plotId = 'fp_imb';
+      const style = effectiveStyles[plotId];
+      const isVisible = ind.visible && tfVisible && (style ? style.visible !== false : true);
+      let hostSeries = entry.series.get(plotId);
+      if (!hostSeries) {
+        try {
+          hostSeries = this.chart.addSeries(
+            LineSeries,
+            {
+              color: 'rgba(0, 0, 0, 0)',
+              lineWidth: 1,
+              lineVisible: false,
+              pointMarkersVisible: false,
+              crosshairMarkerVisible: false,
+              priceScaleId: 'right',
+              visible: true,
+              lastValueVisible: false,
+              priceLineVisible: false,
+              autoscaleInfoProvider: () => null,
+            },
+            mainVIdx
+          );
+          entry.series.set(plotId, hostSeries);
+          if (this.lastCandles.length > 0) {
+            hostSeries.setData(
+              this.lastCandles.map((c) => ({ time: c.time as Time, value: c.close }))
+            );
+          }
+        } catch (err) {
+          console.warn('[UniversalIndicatorConnector] Failed to create FootprintImbalanceChart host series:', err);
+        }
+      }
+
+      if (hostSeries) {
+        let fpImbPrim = entry.footprintImbalance.get(plotId);
+        const fpImbOpts = this.mapFootprintImbalanceChartOptions(ind, isVisible);
+        if (!fpImbPrim) {
+          fpImbPrim = new FootprintImbalanceChartPrimitive(fpImbOpts);
+          try {
+            hostSeries.attachPrimitive(fpImbPrim);
+            entry.footprintImbalance.set(plotId, fpImbPrim);
+            if (this.lastCandles.length > 0) {
+              fpImbPrim.setData(this.lastCandles, this.footprintMap);
+            }
+          } catch (err) {
+            console.warn('[UniversalIndicatorConnector] Failed to attach FootprintImbalanceChartPrimitive:', err);
+          }
+        } else {
+          fpImbPrim.updateOptions(fpImbOpts);
+        }
+      }
+      return;
+    }
+
+
+    if (isFvgIfvgIndicator(ind.type)) {
+      const plotId = 'fvg_ifvg';
+      const style = effectiveStyles[plotId];
+      const isVisible = ind.visible && tfVisible && (style ? style.visible !== false : true);
+      let hostSeries = entry.series.get(plotId);
+      if (!hostSeries) {
+        try {
+          hostSeries = this.chart.addSeries(
+            LineSeries,
+            {
+              color: 'rgba(0, 0, 0, 0)',
+              lineWidth: 1,
+              lineVisible: false,
+              pointMarkersVisible: false,
+              crosshairMarkerVisible: false,
+              priceScaleId: 'right',
+              visible: true,
+              lastValueVisible: false,
+              priceLineVisible: false,
+              autoscaleInfoProvider: () => null,
+            },
+            mainVIdx
+          );
+          entry.series.set(plotId, hostSeries);
+          if (this.lastCandles.length > 0) {
+            hostSeries.setData(
+              this.lastCandles.map((c) => ({ time: c.time as Time, value: c.close }))
+            );
+          }
+        } catch (err) {
+          console.warn('[UniversalIndicatorConnector] Failed to create FVG&IFVG host series:', err);
+        }
+      }
+
+      if (hostSeries) {
+        let fvgPrim = entry.fvgIfvg.get(plotId);
+        const fvgOpts = this.mapFvgIfvgOptions(ind, isVisible);
+        if (!fvgPrim) {
+          fvgPrim = new FvgIfvgPrimitive(fvgOpts);
+          try {
+            hostSeries.attachPrimitive(fvgPrim);
+            entry.fvgIfvg.set(plotId, fvgPrim);
+            if (this.lastCandles.length > 0) {
+              fvgPrim.setData(this.lastCandles, this.footprintMap);
+            }
+          } catch (err) {
+            console.warn('[UniversalIndicatorConnector] Failed to attach FvgIfvgPrimitive:', err);
+          }
+        } else {
+          fvgPrim.updateOptions(fvgOpts);
+        }
+      }
+      return;
+    }
+
+    if (isBigTradesIndicator(ind.type)) {
+      const plotId = 'big_trades';
+      const style = effectiveStyles[plotId];
+      const isVisible = ind.visible && tfVisible && (style ? style.visible !== false : true);
+      let hostSeries = entry.series.get(plotId);
+      if (!hostSeries) {
+        try {
+          hostSeries = this.chart.addSeries(
+            LineSeries,
+            {
+              color: 'rgba(0, 0, 0, 0)',
+              lineWidth: 1,
+              lineVisible: false,
+              pointMarkersVisible: false,
+              crosshairMarkerVisible: false,
+              priceScaleId: 'right',
+              visible: true,
+              lastValueVisible: false,
+              priceLineVisible: false,
+              autoscaleInfoProvider: () => null,
+            },
+            mainVIdx
+          );
+          entry.series.set(plotId, hostSeries);
+          if (this.lastCandles.length > 0) {
+            hostSeries.setData(
+              this.lastCandles.map((c) => ({ time: c.time as Time, value: c.close }))
+            );
+          }
+        } catch (err) {
+          console.warn('[UniversalIndicatorConnector] Failed to create BigTrades host series:', err);
+        }
+      }
+
+      if (hostSeries) {
+        let btPrim = entry.bigTrades.get(plotId);
+        const btOpts = this.mapBigTradesOptions(ind, isVisible);
+        if (!btPrim) {
+          btPrim = new BigTradesPrimitive(btOpts);
+          try {
+            hostSeries.attachPrimitive(btPrim);
+            entry.bigTrades.set(plotId, btPrim);
+            if (this.lastCandles.length > 0) {
+              btPrim.setData(this.lastCandles);
+            }
+            if (this.historicalTicks.length > 0) {
+              btPrim.setHistoricalTicks(this.historicalTicks);
+            }
+          } catch (err) {
+            console.warn('[UniversalIndicatorConnector] Failed to attach BigTradesPrimitive:', err);
+          }
+        } else {
+          btPrim.updateOptions(btOpts);
+        }
+      }
+      return;
+    }
+
     for (const [plotId, style] of Object.entries(effectiveStyles)) {
       const isVisible = ind.visible && tfVisible && (style ? style.visible !== false : true);
-      const isHistogram = style?.plotType === 'histogram';
+      const plotDirective = def?.plots?.find((p) => p.id === plotId);
+      const isCandlestick =
+        isCvdIndicator(ind.type) ||
+        style?.plotType === 'candlestick' ||
+        plotDirective?.type === 'candlestick';
+      const isHistogram = !isCandlestick && style?.plotType === 'histogram';
       const showPriceScale =
         (ind.showLabelsOnPriceScale !== false) &&
         (style?.lastValueVisible !== false) &&
         (chartSettings.indicatorsPriceScaleMode !== 'Hidden');
 
-      const plotDirective = def?.plots?.find((p) => p.id === plotId);
       const isPlotOverlay = plotDirective ? plotDirective.overlay !== false : (style?.overlay !== false);
 
       let plotPriceScaleId = priceScaleId;
@@ -573,7 +1483,26 @@ export class UniversalIndicatorConnector {
       let seriesApi = entry.series.get(plotId);
       if (!seriesApi) {
         try {
-          if (isHistogram) {
+          if (isCandlestick) {
+            const upColor = style?.colorUp || '#089981';
+            const downColor = style?.colorDown || '#f23645';
+            seriesApi = this.chart.addSeries(
+              CandlestickSeries,
+              {
+                upColor,
+                downColor,
+                wickUpColor: upColor,
+                wickDownColor: downColor,
+                borderVisible: false,
+                priceScaleId: plotPriceScaleId,
+                visible: isVisible,
+                lastValueVisible: showPriceScale,
+                priceLineVisible: Boolean(style?.priceLineVisible),
+                autoscaleInfoProvider,
+              },
+              targetPane
+            );
+          } else if (isHistogram) {
             seriesApi = this.chart.addSeries(
               HistogramSeries,
               {
@@ -700,7 +1629,21 @@ export class UniversalIndicatorConnector {
             });
           }
           const paneAutoscalePatch = paneChanged ? { autoscaleInfoProvider } : {};
-          if (isHistogram) {
+          if (isCandlestick) {
+            const upColor = style?.colorUp || '#089981';
+            const downColor = style?.colorDown || '#f23645';
+            seriesApi.applyOptions({
+              upColor,
+              downColor,
+              wickUpColor: upColor,
+              wickDownColor: downColor,
+              borderVisible: false,
+              visible: isVisible,
+              lastValueVisible: showPriceScale,
+              priceLineVisible: Boolean(style?.priceLineVisible),
+              ...paneAutoscalePatch,
+            });
+          } else if (isHistogram) {
             seriesApi.applyOptions({
               color: style?.color || '#089981',
               visible: isVisible,
@@ -908,6 +1851,31 @@ export class UniversalIndicatorConnector {
     const seriesApi = entry.series.get(plotId);
     if (!seriesApi) return;
 
+    // Filter finite numeric timestamps & values and ensure strictly ascending unique time
+    const validPoints: IndicatorPlotDataPoint[] = [];
+    let ptsInOrder = true;
+    let prevPtTime = -Infinity;
+    for (let i = 0; i < points.length; i++) {
+      const pt = points[i];
+      if (!pt || !Number.isFinite(pt.time) || pt.time <= 0 || !Number.isFinite(pt.value)) continue;
+      if (pt.time <= prevPtTime) ptsInOrder = false;
+      prevPtTime = pt.time;
+      validPoints.push(pt);
+    }
+    if (!ptsInOrder && validPoints.length > 1) {
+      validPoints.sort((a, b) => a.time - b.time);
+      let writeIdx = 0;
+      for (let i = 0; i < validPoints.length; i++) {
+        if (writeIdx > 0 && validPoints[writeIdx - 1].time === validPoints[i].time) {
+          validPoints[writeIdx - 1] = validPoints[i];
+        } else {
+          validPoints[writeIdx++] = validPoints[i];
+        }
+      }
+      validPoints.length = writeIdx;
+    }
+    points = validPoints;
+
     const style = ind.styles[plotId];
     const isHistogram = style?.plotType === 'histogram';
     const isDiscontinuous = isDiscontinuousPlot(ind.type, plotId);
@@ -1073,6 +2041,108 @@ export class UniversalIndicatorConnector {
     const dirtyEvalKeys = new Map<string, string>();
 
     for (const ind of this.currentIndicators) {
+      if (isVpVwapLevelsIndicator(ind.type)) {
+        const entry = this.managed.get(ind.id);
+        if (entry && (candlesChanged || entry.vpVwapCandlesSig !== candlesSig)) {
+          entry.vpVwapCandlesSig = candlesSig;
+          const hostSeries = entry.series.get('vp_vwap');
+          if (hostSeries) {
+            try {
+              hostSeries.setData(candles.map((c) => ({ time: c.time as Time, value: c.close })));
+            } catch {}
+          }
+          const vpPrim = entry.vpVwapLevels.get('vp_vwap');
+          if (vpPrim) {
+            vpPrim.setData(candles);
+            void this.ensureVpVwapHistoryHydrated();
+          }
+        }
+        continue;
+      }
+      if (isKzpIndicator(ind.type)) {
+        const entry = this.managed.get(ind.id);
+        if (entry && (candlesChanged || entry.kzpCandlesSig !== candlesSig)) {
+          entry.kzpCandlesSig = candlesSig;
+          const hostSeries = entry.series.get('kzp');
+          if (hostSeries) {
+            try {
+              hostSeries.setData(candles.map((c) => ({ time: c.time as Time, value: c.close })));
+            } catch {}
+          }
+          const kzpPrim = entry.kzp.get('kzp');
+          if (kzpPrim) {
+            kzpPrim.setData(candles);
+            void this.ensureKzpHistoryHydrated();
+          }
+        }
+        continue;
+      }
+      if (isFootprintImbalanceChartIndicator(ind.type)) {
+        const entry = this.managed.get(ind.id);
+        if (entry && (candlesChanged || entry.fpImbCandlesSig !== candlesSig)) {
+          entry.fpImbCandlesSig = candlesSig;
+          const hostSeries = entry.series.get('fp_imb');
+          if (hostSeries) {
+            try {
+              hostSeries.setData(candles.map((c) => ({ time: c.time as Time, value: c.close })));
+            } catch {}
+          }
+          const fpImbPrim = entry.footprintImbalance.get('fp_imb');
+          if (fpImbPrim) {
+            fpImbPrim.setData(candles, this.footprintMap);
+          }
+        }
+        continue;
+      }
+      if (isFvgIfvgIndicator(ind.type)) {
+        const entry = this.managed.get(ind.id);
+        if (entry && (candlesChanged || entry.fvgIfvgCandlesSig !== candlesSig)) {
+          entry.fvgIfvgCandlesSig = candlesSig;
+          const hostSeries = entry.series.get('fvg_ifvg');
+          if (hostSeries) {
+            try {
+              hostSeries.setData(candles.map((c) => ({ time: c.time as Time, value: c.close })));
+            } catch {}
+          }
+          const fvgPrim = entry.fvgIfvg.get('fvg_ifvg');
+          if (fvgPrim) {
+            fvgPrim.setData(candles, this.footprintMap);
+          }
+        }
+        continue;
+      }
+      if (isCvdIndicator(ind.type)) {
+        const entry = this.managed.get(ind.id);
+        if (entry) {
+          this.syncCvdSeriesData(entry, this.lastCandles);
+        }
+        continue;
+      }
+      if (isBigTradesIndicator(ind.type)) {
+        const entry = this.managed.get(ind.id);
+        if (entry && (candlesChanged || entry.bigTradesCandlesSig !== candlesSig)) {
+          entry.bigTradesCandlesSig = candlesSig;
+          const hostSeries = entry.series.get('big_trades');
+          if (hostSeries) {
+            try {
+              hostSeries.setData(candles.map((c) => ({ time: c.time as Time, value: c.close })));
+            } catch {}
+          }
+          const btPrim = entry.bigTrades.get('big_trades');
+          if (btPrim) {
+            btPrim.setData(candles);
+          }
+        }
+        continue;
+      }
+      if (isCvdIndicator(ind.type)) {
+        const entry = this.managed.get(ind.id);
+        if (entry && (candlesChanged || entry.cvdCandlesSig !== candlesSig)) {
+          entry.cvdCandlesSig = candlesSig;
+          this.syncCvdSeriesData(entry, candles);
+        }
+        continue;
+      }
       if (isVolumeIndicatorType(ind.type)) continue;
 
       const entry = this.managed.get(ind.id);
@@ -1195,6 +2265,88 @@ export class UniversalIndicatorConnector {
     }
 
     for (const ind of this.currentIndicators) {
+      if (isVpVwapLevelsIndicator(ind.type)) {
+        const entry = this.managed.get(ind.id);
+        if (!entry) continue;
+        const hostSeries = entry.series.get('vp_vwap');
+        if (hostSeries) {
+          try {
+            hostSeries.update({ time: candle.time as Time, value: candle.close });
+          } catch {}
+        }
+        const vpPrim = entry.vpVwapLevels.get('vp_vwap');
+        if (vpPrim) {
+          vpPrim.updateRealtimeCandle(candle);
+        }
+        continue;
+      }
+      if (isKzpIndicator(ind.type)) {
+        const entry = this.managed.get(ind.id);
+        if (!entry) continue;
+        const hostSeries = entry.series.get('kzp');
+        if (hostSeries) {
+          try {
+            hostSeries.update({ time: candle.time as Time, value: candle.close });
+          } catch {}
+        }
+        const kzpPrim = entry.kzp.get('kzp');
+        if (kzpPrim) {
+          kzpPrim.updateRealtimeCandle(candle);
+        }
+        continue;
+      }
+      if (isFootprintImbalanceChartIndicator(ind.type)) {
+        const entry = this.managed.get(ind.id);
+        if (!entry) continue;
+        const hostSeries = entry.series.get('fp_imb');
+        if (hostSeries) {
+          try {
+            hostSeries.update({ time: candle.time as Time, value: candle.close });
+          } catch {}
+        }
+        const fpImbPrim = entry.footprintImbalance.get('fp_imb');
+        if (fpImbPrim) {
+          fpImbPrim.updateRealtimeCandle(candle);
+        }
+        continue;
+      }
+      if (isFvgIfvgIndicator(ind.type)) {
+        const entry = this.managed.get(ind.id);
+        if (!entry) continue;
+        const hostSeries = entry.series.get('fvg_ifvg');
+        if (hostSeries) {
+          try {
+            hostSeries.update({ time: candle.time as Time, value: candle.close });
+          } catch {}
+        }
+        const fvgPrim = entry.fvgIfvg.get('fvg_ifvg');
+        if (fvgPrim) {
+          fvgPrim.updateRealtimeCandle(candle);
+        }
+        continue;
+      }
+      if (isCvdIndicator(ind.type)) {
+        const entry = this.managed.get(ind.id);
+        if (entry) {
+          this.syncCvdSeriesData(entry, this.lastCandles);
+        }
+        continue;
+      }
+      if (isBigTradesIndicator(ind.type)) {
+        const entry = this.managed.get(ind.id);
+        if (!entry) continue;
+        const hostSeries = entry.series.get('big_trades');
+        if (hostSeries) {
+          try {
+            hostSeries.update({ time: candle.time as Time, value: candle.close });
+          } catch {}
+        }
+        const btPrim = entry.bigTrades.get('big_trades');
+        if (btPrim) {
+          btPrim.updateRealtimeCandle(candle);
+        }
+        continue;
+      }
       if (isVolumeIndicatorType(ind.type)) {
         const entry = this.managed.get(ind.id);
         if (!entry) continue;
@@ -1291,7 +2443,16 @@ export class UniversalIndicatorConnector {
     if (this.isDestroyed) return;
 
     const indicatorsToSub = this.currentIndicators
-      .filter((i) => !isVolumeIndicatorType(i.type))
+      .filter(
+        (i) =>
+          !isVolumeIndicatorType(i.type) &&
+          !isKzpIndicator(i.type) &&
+          !isCvdIndicator(i.type) &&
+          !isFootprintImbalanceChartIndicator(i.type) &&
+          !isFvgIfvgIndicator(i.type) &&
+          !isBigTradesIndicator(i.type) &&
+          !isVpVwapLevelsIndicator(i.type)
+      )
       .map((i) => ({
         instanceId: i.id,
         indicatorId: LEGACY_INDICATOR_MIGRATION_MAP[i.type] || i.type,
@@ -1550,6 +2711,34 @@ export class UniversalIndicatorConnector {
           firstSeries.detachPrimitive(fp);
         } catch {}
       }
+      for (const kzp of entry.kzp.values()) {
+        try {
+          firstSeries.detachPrimitive(kzp);
+        } catch {}
+      }
+      for (const fpImb of entry.footprintImbalance.values()) {
+        try {
+          firstSeries.detachPrimitive(fpImb);
+        } catch {}
+      }
+      for (const fvg of entry.fvgIfvg.values()) {
+        try {
+          firstSeries.detachPrimitive(fvg);
+        } catch {}
+        try {
+          fvg.destroy();
+        } catch {}
+      }
+      for (const bt of entry.bigTrades.values()) {
+        try {
+          firstSeries.detachPrimitive(bt);
+        } catch {}
+      }
+      for (const vp of entry.vpVwapLevels.values()) {
+        try {
+          firstSeries.detachPrimitive(vp);
+        } catch {}
+      }
       for (const pl of entry.priceLines) {
         try {
           firstSeries.removePriceLine(pl);
@@ -1565,8 +2754,204 @@ export class UniversalIndicatorConnector {
     entry.bands.clear();
     entry.bandAttachedSeries?.clear();
     entry.footprints.clear();
+    entry.kzp.clear();
+    entry.footprintImbalance.clear();
+    for (const fvg of entry.fvgIfvg.values()) {
+      try {
+        fvg.destroy();
+      } catch {}
+    }
+    entry.fvgIfvg.clear();
+    entry.bigTrades.clear();
+    entry.vpVwapLevels.clear();
     entry.priceLines = [];
     entry.autoscaleProviders.clear();
+  }
+
+  private refreshKzpPrimitivesForSymbol(targetSymbol: string): void {
+    if (this.isDestroyed || this.symbol !== targetSymbol) return;
+    for (const entry of this.managed.values()) {
+      for (const kzp of entry.kzp.values()) {
+        if ((kzp.getOptions().symbol || '').trim() === targetSymbol) {
+          kzp.refreshMergedHistory();
+        }
+      }
+    }
+  }
+
+  private async ensureKzpHistoryHydrated(): Promise<void> {
+    if (this.isDestroyed || !this.symbol || this.lastCandles.length === 0 || !this.hasKzp()) {
+      return;
+    }
+
+    let refKzp: KzpPrimitive | null = null;
+    for (const entry of this.managed.values()) {
+      for (const kzp of entry.kzp.values()) {
+        refKzp = kzp;
+        break;
+      }
+      if (refKzp) break;
+    }
+    if (!refKzp) return;
+
+    const opts = refKzp.getOptions();
+    const cov = refKzp.getHistoryCoverage();
+    const reqSymbol = this.symbol;
+
+    let state = KZP_HYDRATION_STATE.get(reqSymbol);
+    if (!state) {
+      state = { last15mAt: 0, last1hAt: 0 };
+      KZP_HYDRATION_STATE.set(reqSymbol, state);
+    }
+
+    const now = Date.now();
+    const has15mGap =
+      cov.chartFirstTime > 0 &&
+      (cov.latest15mTime <= 0 || cov.chartFirstTime - cov.latest15mTime > 1800);
+
+    const need15m =
+      ((!cov.hasCoarse15m && cov.spanDays < 6) || has15mGap) &&
+      now - state.last15mAt > KZP_HYDRATE_TTL_MS;
+
+    const needsExtended =
+      opts.showDataTable ||
+      opts.showRangeLevels ||
+      opts.showDOpen ||
+      opts.showDHl ||
+      opts.showDMid ||
+      opts.showDSep ||
+      opts.showWOpen ||
+      opts.showWHl ||
+      opts.showWMid ||
+      opts.showWSep ||
+      opts.showMOpen ||
+      opts.showMHl ||
+      opts.showMMid ||
+      opts.showMSep ||
+      opts.sessionLimit > 8;
+
+    const has1hGap =
+      cov.chartFirstTime > 0 &&
+      (cov.latest1hTime <= 0 || cov.chartFirstTime - cov.latest1hTime > 7200);
+
+    const need1h =
+      needsExtended &&
+      ((!cov.hasCoarse1h && cov.spanDays < 28) || has1hGap) &&
+      now - state.last1hAt > KZP_HYDRATE_TTL_MS;
+
+    const tasks: Promise<void>[] = [];
+
+    if (need15m) {
+      if (!state.inflight15m) {
+        state.last15mAt = now;
+        state.inflight15m = transport
+          .fetchCandles(reqSymbol, '15m', undefined, undefined, 1000)
+          .then((candles) => {
+            if (candles && candles.length > 0) {
+              ingestKzpSymbolHistory(reqSymbol, candles, '15m');
+              this.refreshKzpPrimitivesForSymbol(reqSymbol);
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            const st = KZP_HYDRATION_STATE.get(reqSymbol);
+            if (st) st.inflight15m = undefined;
+          });
+      }
+      tasks.push(state.inflight15m);
+    }
+
+    if (need1h) {
+      if (!state.inflight1h) {
+        state.last1hAt = now;
+        state.inflight1h = transport
+          .fetchCandles(reqSymbol, '1h', undefined, undefined, 1000)
+          .then((candles) => {
+            if (candles && candles.length > 0) {
+              ingestKzpSymbolHistory(reqSymbol, candles, '1h');
+              this.refreshKzpPrimitivesForSymbol(reqSymbol);
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            const st = KZP_HYDRATION_STATE.get(reqSymbol);
+            if (st) st.inflight1h = undefined;
+          });
+      }
+      tasks.push(state.inflight1h);
+    }
+
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    }
+  }
+
+  private refreshVpVwapPrimitivesForSymbol(targetSymbol: string): void {
+    if (this.isDestroyed || this.symbol !== targetSymbol) return;
+    for (const entry of this.managed.values()) {
+      for (const vp of entry.vpVwapLevels.values()) {
+        if ((vp.getOptions().symbol || '').trim() === targetSymbol) {
+          vp.refreshMergedHistory();
+        }
+      }
+    }
+  }
+
+  private async ensureVpVwapHistoryHydrated(): Promise<void> {
+    if (this.isDestroyed || !this.symbol || this.lastCandles.length === 0 || !this.hasVpVwapLevels()) {
+      return;
+    }
+
+    let refVp: VpVwapLevelsPrimitive | null = null;
+    for (const entry of this.managed.values()) {
+      for (const vp of entry.vpVwapLevels.values()) {
+        refVp = vp;
+        break;
+      }
+      if (refVp) break;
+    }
+    if (!refVp) return;
+
+    const opts = refVp.getOptions();
+    if (opts.htfResolution === 'chart') return;
+    const htfRes = opts.htfResolution || '15m';
+    const cov = refVp.getHistoryCoverage();
+    const reqSymbol = this.symbol;
+
+    let state = VP_HYDRATION_STATE.get(reqSymbol);
+    if (!state) {
+      state = { lastFetchedAtByRes: {}, inflightByRes: {} };
+      VP_HYDRATION_STATE.set(reqSymbol, state);
+    }
+
+    const now = Date.now();
+    const lastAt = state.lastFetchedAtByRes[htfRes] ?? 0;
+    const hasGap =
+      cov.chartFirstTime > 0 &&
+      (cov.latestHtfTime <= 0 || cov.chartFirstTime - cov.latestHtfTime > Math.max(1800, cov.targetStepSec * 2));
+
+    const needsFetch = ((!cov.hasTargetHtf && cov.spanDays < 4) || hasGap) && now - lastAt > KZP_HYDRATE_TTL_MS;
+    if (!needsFetch) return;
+
+    let inflight = state.inflightByRes[htfRes];
+    if (!inflight) {
+      state.lastFetchedAtByRes[htfRes] = now;
+      inflight = transport
+        .fetchCandles(reqSymbol, htfRes, undefined, undefined, 1000)
+        .then((candles) => {
+          if (candles && candles.length > 0) {
+            ingestVpVwapSymbolHistory(reqSymbol, candles, htfRes);
+            this.refreshVpVwapPrimitivesForSymbol(reqSymbol);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          const st = VP_HYDRATION_STATE.get(reqSymbol);
+          if (st) st.inflightByRes[htfRes] = undefined;
+        });
+      state.inflightByRes[htfRes] = inflight;
+    }
+    await inflight;
   }
 
   public destroy(): void {

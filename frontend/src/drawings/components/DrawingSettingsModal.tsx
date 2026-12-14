@@ -73,12 +73,14 @@ export const DrawingSettingsModal: React.FC<DrawingSettingsModalProps> = ({
 
   // Snapshot original drawing when modal opens to allow instant revert on Cancel
   const originalSnapshotRef = useRef<UserDrawing>(JSON.parse(JSON.stringify(drawing)));
+  const didResetDefaultsRef = useRef<boolean>(false);
 
   // Sync draft when incoming drawing changes or modal opens
   useEffect(() => {
     if (isOpen) {
       const snap = JSON.parse(JSON.stringify(drawing));
       originalSnapshotRef.current = snap;
+      didResetDefaultsRef.current = false;
       setDraft(snap);
       const initialTab: TabType =
         drawing.type === 'fixed_range_volume_profile' ||
@@ -184,11 +186,18 @@ export const DrawingSettingsModal: React.FC<DrawingSettingsModalProps> = ({
     } catch {}
     setIsDragging(true);
     isDraggingRef.current = true;
+    const modalW = modalRef.current?.offsetWidth || 420;
+    const modalH = modalRef.current?.offsetHeight || 520;
+    dragBoundsRef.current = {
+      maxX: Math.max(8, window.innerWidth - modalW - 8),
+      maxY: Math.max(8, window.innerHeight - modalH - 8),
+    };
     dragStartMouseRef.current = { x: e.clientX, y: e.clientY };
     dragStartPosRef.current = { ...currentPosRef.current };
   };
 
   const rafIdRef = useRef<number | null>(null);
+  const dragBoundsRef = useRef<{ maxX: number; maxY: number }>({ maxX: 800, maxY: 400 });
 
   useEffect(() => {
     if (!isDragging) return;
@@ -196,8 +205,11 @@ export const DrawingSettingsModal: React.FC<DrawingSettingsModalProps> = ({
       if (!isDraggingRef.current) return;
       const dx = e.clientX - dragStartMouseRef.current.x;
       const dy = e.clientY - dragStartMouseRef.current.y;
-      const clamped = getClampedPos(dragStartPosRef.current.x + dx, dragStartPosRef.current.y + dy);
-      currentPosRef.current = clamped;
+      const { maxX, maxY } = dragBoundsRef.current;
+      currentPosRef.current = {
+        x: Math.max(8, Math.min(maxX, dragStartPosRef.current.x + dx)),
+        y: Math.max(8, Math.min(maxY, dragStartPosRef.current.y + dy)),
+      };
       if (!rafIdRef.current) {
         rafIdRef.current = requestAnimationFrame(() => {
           rafIdRef.current = null;
@@ -250,6 +262,7 @@ export const DrawingSettingsModal: React.FC<DrawingSettingsModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isSaveModalOpen || templateToDelete !== null) return;
       if (e.key === 'Escape') {
         e.stopPropagation();
         handleCancel();
@@ -257,11 +270,12 @@ export const DrawingSettingsModal: React.FC<DrawingSettingsModalProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen]);
+  }, [isOpen, isSaveModalOpen, templateToDelete]);
 
   if (!isOpen) return null;
 
   const handleDraftChange = (updates: Partial<UserDrawing>) => {
+    didResetDefaultsRef.current = false;
     const next: UserDrawing = {
       ...draft,
       ...updates,
@@ -278,10 +292,16 @@ export const DrawingSettingsModal: React.FC<DrawingSettingsModalProps> = ({
   const handleApplyDefaults = () => {
     const reset = drawingTemplateManager.resetToDefaults(draft);
     handleDraftChange(reset);
+    didResetDefaultsRef.current = true;
     setShowTemplateMenu(false);
   };
 
   const handleOk = () => {
+    if (didResetDefaultsRef.current) {
+      drawingTemplateManager.clearLastUsedSettings(draft.type);
+    } else {
+      drawingTemplateManager.saveLastUsedSettings(draft);
+    }
     // Commit saved changes to database
     onSave(draft, true);
     onClose();

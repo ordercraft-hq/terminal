@@ -30,81 +30,158 @@ import (
 )
 
 type Server struct {
-	storage         *storage.Storage
-	coordinator     *datafeed.Coordinator
-	streamHub       *StreamHub
-	calendarSvc     *calendar.Service
-	newsSvc         *news.Service
-	screenerSvc     *screener.Service
-	watchlistSvc    *watchlist.Service
-	alpacaProv      *providers.AlpacaProvider
-	oandaProv       *providers.OandaProvider
-	bridgeProv      *providers.DataBridgeProvider
-	indicatorEngine IndicatorEngine
-	scriptingEngine *scripting.Engine
-	mux             *http.ServeMux
-	server          *http.Server
-	authToken       string
-	bindHost        string
-	version         string
+	storage           *storage.Storage
+	coordinator       *datafeed.Coordinator
+	streamHub         *StreamHub
+	calendarSvc       *calendar.Service
+	newsSvc           *news.Service
+	screenerSvc       *screener.Service
+	watchlistSvc      *watchlist.Service
+	binanceProv       *providers.BinanceProvider
+	bybitProv         *providers.BybitProvider
+	coinbaseProv      *providers.CoinbaseProvider
+	alpacaProv        *providers.AlpacaProvider
+	oandaProv         *providers.OandaProvider
+	bridgeProv        *providers.DataBridgeProvider
+	provMu            sync.RWMutex
+	disabledProviders map[string]bool
+	indicatorEngine   IndicatorEngine
+	scriptingEngine   *scripting.Engine
+	mux               *http.ServeMux
+	server            *http.Server
+	authToken         string
+	bindHost          string
+	version           string
+}
+
+type providerConfigRecord struct {
+	Provider    string `json:"provider"`
+	AccountID   string `json:"accountId,omitempty"`
+	APIKey      string `json:"apiKey,omitempty"`
+	APISecret   string `json:"apiSecret,omitempty"`
+	EndpointURL string `json:"endpointUrl,omitempty"`
+	Disabled    bool   `json:"disabled,omitempty"`
+}
+
+func loadProviderRecord(ctx context.Context, st *storage.Storage, provID string) (providerConfigRecord, bool) {
+	if st == nil {
+		return providerConfigRecord{}, false
+	}
+	raw, err := st.GetAPIKey(ctx, provID)
+	if err != nil || raw == "" {
+		return providerConfigRecord{}, false
+	}
+	var rec providerConfigRecord
+	if json.Unmarshal([]byte(raw), &rec) != nil {
+		return providerConfigRecord{}, false
+	}
+	return rec, true
+}
+
+func saveProviderRecord(ctx context.Context, st *storage.Storage, rec providerConfigRecord) error {
+	if st == nil {
+		return nil
+	}
+	b, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	return st.SaveAPIKey(ctx, rec.Provider, string(b))
 }
 
 func NewServer(s *storage.Storage) *Server {
 	coord := datafeed.NewCoordinator()
-	coord.RegisterProvider(providers.NewBinanceProvider())
-	coord.RegisterProvider(providers.NewBybitProvider())
-	coord.RegisterProvider(providers.NewCoinbaseProvider())
-	coord.RegisterAlias("COINBASEPRO", "COINBASE")
-	coord.RegisterAlias("GDAX", "COINBASE")
+	binanceProv := providers.NewBinanceProvider()
+	bybitProv := providers.NewBybitProvider()
+	coinbaseProv := providers.NewCoinbaseProvider()
 	alpacaProv := providers.NewAlpacaProvider()
+	oandaProv := providers.NewOandaProvider()
+	bridgeProv := providers.NewDataBridgeProvider()
+	disabledProviders := make(map[string]bool)
+
+	registerBuiltIn := func(id string) {
+		switch id {
+		case "BINANCE":
+			coord.RegisterProvider(binanceProv)
+		case "BYBIT":
+			coord.RegisterProvider(bybitProv)
+		case "COINBASE":
+			coord.RegisterProvider(coinbaseProv)
+			coord.RegisterAlias("COINBASEPRO", "COINBASE")
+			coord.RegisterAlias("GDAX", "COINBASE")
+		case "DATABRIDGE":
+			coord.RegisterProvider(bridgeProv)
+			coord.RegisterAlias("BRIDGE", bridgeProv.Name())
+			coord.RegisterAlias("L2FEED", bridgeProv.Name())
+		}
+	}
+
+	for _, id := range []string{"BINANCE", "BYBIT", "COINBASE", "DATABRIDGE"} {
+		rec, ok := loadProviderRecord(context.Background(), s, id)
+		if ok && rec.Disabled {
+			disabledProviders[id] = true
+			if id == "DATABRIDGE" {
+				bridgeProv.SetEnabled(false)
+			}
+			continue
+		}
+		registerBuiltIn(id)
+		if ok {
+			switch id {
+			case "DATABRIDGE":
+				if err := bridgeProv.SetConfig(rec.AccountID, rec.APIKey, rec.APISecret, rec.EndpointURL); err != nil {
+					log.Printf("[Server] Failed to restore DataBridge config: %v\n", err)
+				}
+			case "BINANCE":
+				if rec.APISecret != "" {
+					binanceProv.SetEnvironment(rec.APISecret)
+				}
+				if rec.EndpointURL != "" {
+					binanceProv.SetBaseURL(rec.EndpointURL)
+				}
+			case "BYBIT":
+				if rec.EndpointURL != "" {
+					bybitProv.SetBaseURL(rec.EndpointURL)
+				}
+			case "COINBASE":
+				if rec.EndpointURL != "" {
+					coinbaseProv.SetBaseURL(rec.EndpointURL)
+				}
+			}
+		}
+	}
+
 	coord.RegisterProvider(alpacaProv)
 	coord.RegisterAlias("ALPACA", alpacaProv.Name())
-	oandaProv := providers.NewOandaProvider()
 	coord.RegisterProvider(oandaProv)
 
-	bridgeProv := providers.NewDataBridgeProvider()
-	coord.RegisterProvider(bridgeProv)
-	coord.RegisterAlias("BRIDGE", bridgeProv.Name())
-	coord.RegisterAlias("L2FEED", bridgeProv.Name())
-
 	// Restore any credentials saved in database
-	if s != nil {
-		if rawKey, err := s.GetAPIKey(context.Background(), "ALPACA"); err == nil && rawKey != "" {
-			var creds struct {
-				APIKey    string `json:"apiKey"`
-				APISecret string `json:"apiSecret"`
-			}
-			if json.Unmarshal([]byte(rawKey), &creds) == nil && creds.APIKey != "" {
-				alpacaProv.SetCredentials(creds.APIKey, creds.APISecret)
-			}
-		}
-		if rawKey, err := s.GetAPIKey(context.Background(), "OANDA"); err == nil && rawKey != "" {
-			var creds struct {
-				AccountID string `json:"accountId"`
-				APIKey    string `json:"apiKey"`
-				APISecret string `json:"apiSecret"`
-			}
-			if json.Unmarshal([]byte(rawKey), &creds) == nil && creds.APIKey != "" {
-				oandaProv.SetCredentials(creds.AccountID, creds.APIKey, creds.APISecret)
-			}
-		}
+	if rec, ok := loadProviderRecord(context.Background(), s, "ALPACA"); ok && rec.APIKey != "" {
+		alpacaProv.SetCredentials(rec.APIKey, rec.APISecret)
+	}
+	if rec, ok := loadProviderRecord(context.Background(), s, "OANDA"); ok && rec.APIKey != "" {
+		oandaProv.SetCredentials(rec.AccountID, rec.APIKey, rec.APISecret)
 	}
 
 	hub := NewStreamHub(coord)
 
 	wlSvc := watchlist.NewService()
 	srv := &Server{
-		storage:      s,
-		coordinator:  coord,
-		streamHub:    hub,
-		calendarSvc:  calendar.NewService(),
-		newsSvc:      news.NewService(),
-		watchlistSvc: wlSvc,
-		screenerSvc:  screener.NewService(),
-		alpacaProv:   alpacaProv,
-		oandaProv:    oandaProv,
-		bridgeProv:   bridgeProv,
-		mux:          http.NewServeMux(),
+		storage:           s,
+		coordinator:       coord,
+		streamHub:         hub,
+		calendarSvc:       calendar.NewService(),
+		newsSvc:           news.NewService(),
+		watchlistSvc:      wlSvc,
+		screenerSvc:       screener.NewService(),
+		binanceProv:       binanceProv,
+		bybitProv:         bybitProv,
+		coinbaseProv:      coinbaseProv,
+		alpacaProv:        alpacaProv,
+		oandaProv:         oandaProv,
+		bridgeProv:        bridgeProv,
+		disabledProviders: disabledProviders,
+		mux:               http.NewServeMux(),
 	}
 
 	var wEng *wickra.Engine
@@ -346,6 +423,9 @@ func (s *Server) routes() {
 	handleAPI("/api/datafeed/candles", s.handleGetCandles)
 	handleAPI("/api/datafeed/symbols", s.handleSearchSymbols)
 	handleAPI("/api/datafeed/footprint", s.handleGetFootprint)
+	handleAPI("/api/datafeed/depth", s.handleGetDepth)
+	handleAPI("/api/datafeed/ticks", s.handleGetTicks)
+	handleAPI("/api/datafeed/heatmap", s.handleGetHeatmapHistory)
 
 	// Unified real-time WebSocket stream relay (never gzip-wrapped)
 	s.mux.HandleFunc("/ws", s.streamHub.ServeHTTP)
@@ -516,6 +596,205 @@ func (s *Server) handleGetFootprint(w http.ResponseWriter, r *http.Request) {
 		"bars":   bars,
 		"s":      "ok",
 		"symbol": fullSymbol,
+	})
+}
+
+func (s *Server) handleGetDepth(w http.ResponseWriter, r *http.Request) {
+	if !enableCORS(w, r) {
+		return
+	}
+
+	q := r.URL.Query()
+	fullSymbol := strings.TrimSpace(q.Get("symbol"))
+	if fullSymbol == "" {
+		fullSymbol = "DATABRIDGE:ENQZ26"
+	}
+	levels, _ := strconv.Atoi(q.Get("levels"))
+	if levels <= 0 {
+		levels = 20
+	}
+	if levels > 100 {
+		levels = 100
+	}
+
+	depth, err := s.coordinator.GetDepth(r.Context(), fullSymbol, levels)
+	if err != nil {
+		http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"symbol": fullSymbol,
+		"time":   depth.Time,
+		"bids":   depth.Bids,
+		"asks":   depth.Asks,
+		"s":      "ok",
+	})
+}
+
+func (s *Server) loadMergedTicks(ctx context.Context, fullSymbol string, from, to int64, count int) ([]datafeed.TickData, error) {
+	ticks, err := s.coordinator.GetTicks(ctx, fullSymbol, from, to, count)
+	buffered := s.streamHub.GetBufferedTicks(fullSymbol, from, to, count)
+	if err != nil {
+		if len(buffered) > 0 {
+			return buffered, nil
+		}
+		return nil, err
+	}
+	if len(buffered) > 0 {
+		if len(ticks) == 0 {
+			ticks = buffered
+		} else {
+			lastHist := ticks[len(ticks)-1]
+			lastKey := lastHist.TimeNano
+			if lastKey <= 0 {
+				lastKey = lastHist.Time * 1_000_000_000
+			}
+			for _, bt := range buffered {
+				btKey := bt.TimeNano
+				if btKey <= 0 {
+					btKey = bt.Time * 1_000_000_000
+				}
+				if btKey > lastKey {
+					ticks = append(ticks, bt)
+				}
+			}
+			if count > 0 && len(ticks) > count {
+				ticks = ticks[len(ticks)-count:]
+			}
+		}
+	}
+	if ticks == nil {
+		ticks = []datafeed.TickData{}
+	}
+	return ticks, nil
+}
+
+func (s *Server) handleGetTicks(w http.ResponseWriter, r *http.Request) {
+	if !enableCORS(w, r) {
+		return
+	}
+
+	q := r.URL.Query()
+	fullSymbol := strings.TrimSpace(q.Get("symbol"))
+	if fullSymbol == "" {
+		fullSymbol = "BINANCE:BTCUSDT"
+	}
+
+	from, _ := strconv.ParseInt(q.Get("from"), 10, 64)
+	to, _ := strconv.ParseInt(q.Get("to"), 10, 64)
+	count, _ := strconv.Atoi(q.Get("count"))
+	if count <= 0 {
+		count = 5000
+	}
+	if count > 500000 {
+		count = 500000
+	}
+
+	ticks, err := s.loadMergedTicks(r.Context(), fullSymbol, from, to, count)
+	if err != nil {
+		http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"ticks":  ticks,
+		"s":      "ok",
+		"symbol": fullSymbol,
+	})
+}
+
+func (s *Server) handleGetHeatmapHistory(w http.ResponseWriter, r *http.Request) {
+	if !enableCORS(w, r) {
+		return
+	}
+
+	q := r.URL.Query()
+	fullSymbol := strings.TrimSpace(q.Get("symbol"))
+	if fullSymbol == "" {
+		fullSymbol = "DATABRIDGE:ENQZ26"
+	}
+	windowSec, _ := strconv.ParseInt(q.Get("window"), 10, 64)
+	if windowSec <= 0 {
+		windowSec = 3600
+	}
+	if windowSec > 28800 {
+		windowSec = 28800
+	}
+	depthLimit, _ := strconv.Atoi(q.Get("depthLimit"))
+	if depthLimit <= 0 || depthLimit > 7200 {
+		depthLimit = 7200
+	}
+	tickLimit, _ := strconv.Atoi(q.Get("tickLimit"))
+	if tickLimit <= 0 || tickLimit > 50000 {
+		tickLimit = 25000
+	}
+
+	nowMs := time.Now().UnixMilli()
+	nowSec := nowMs / 1000
+	fromSec := nowSec - windowSec
+	fromMs := nowMs - windowSec*1000
+
+	depths := s.streamHub.GetBufferedDepth(fullSymbol, fromMs, 0, depthLimit)
+	if len(depths) == 0 {
+		snapCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		snap, snapErr := s.coordinator.GetDepth(snapCtx, fullSymbol, 200)
+		cancel()
+		if snapErr == nil && (len(snap.Bids) > 0 || len(snap.Asks) > 0) {
+			tMs := snap.TimeMs
+			if tMs <= 0 {
+				if snap.Time > 0 {
+					tMs = snap.Time * 1000
+				} else {
+					tMs = nowMs
+				}
+			}
+			tSec := snap.Time
+			if tSec <= 0 {
+				tSec = tMs / 1000
+			}
+			depths = []HeatmapDepthFrame{{
+				Symbol: fullSymbol,
+				Time:   tSec,
+				TimeMs: tMs,
+				Bids:   snap.Bids,
+				Asks:   snap.Asks,
+			}}
+		} else {
+			depths = []HeatmapDepthFrame{}
+		}
+	}
+
+	ticks, err := s.loadMergedTicks(r.Context(), fullSymbol, fromSec, nowSec, tickLimit)
+	if err != nil {
+		ticks = []datafeed.TickData{}
+	}
+
+	// Provide lightweight 1m/1s candle context when no execution ticks are buffered yet so BBO/price trace isn't blank.
+	var candles []datafeed.Candle
+	if len(ticks) == 0 {
+		histCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		res := "1m"
+		cList, histErr := s.coordinator.GetCandles(histCtx, fullSymbol, res, fromSec, nowSec, 120)
+		cancel()
+		if histErr == nil && len(cList) > 0 {
+			candles = cList
+		}
+	}
+	if candles == nil {
+		candles = []datafeed.Candle{}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"s":              "ok",
+		"symbol":         fullSymbol,
+		"server_time_ms": nowMs,
+		"depths":         depths,
+		"ticks":          ticks,
+		"candles":        candles,
 	})
 }
 
@@ -1006,12 +1285,15 @@ func (s *Server) handleProvidersStatus(w http.ResponseWriter, r *http.Request) {
 			if l2p, ok := p.(datafeed.L2DataProvider); ok && l2p.GetDataTier() == datafeed.DataTierL2 {
 				tier = "L2"
 			}
+			rec, _ := loadProviderRecord(r.Context(), s.storage, id)
 			info := map[string]interface{}{
 				"id":                 id,
 				"name":               p.Name(),
 				"status":             "connected",
 				"supportedIntervals": intervals,
 				"dataTier":           tier,
+				"editable":           true,
+				"deletable":          true,
 			}
 			switch id {
 			case "DATABRIDGE":
@@ -1019,22 +1301,101 @@ func (s *Server) handleProvidersStatus(w http.ResponseWriter, r *http.Request) {
 				info["type"] = "l2_bridge"
 				info["latencyMs"] = 1
 				info["dataTier"] = "L2"
-				info["docUrl"] = "https://github.com/ordercraft-hq/terminal"
+				info["docUrl"] = "https://github.com/ordercraft-hq/terminal/blob/main/docs/provider-guide.md"
+				acc, tok, env, baseURL, configured := "", "", "live", "", false
+				if s.bridgeProv != nil {
+					acc, tok, env, baseURL, configured = s.bridgeProv.RawConfig()
+				}
+				if rec.AccountID != "" {
+					acc = rec.AccountID
+				}
+				if rec.EndpointURL != "" {
+					baseURL = rec.EndpointURL
+				}
+				if rec.APIKey != "" {
+					tok = rec.APIKey
+					configured = true
+				}
+				if rec.APISecret == "delayed" || env == "delayed" {
+					env = "delayed"
+				} else {
+					env = "live"
+				}
+				info["accountId"] = acc
+				info["endpointUrl"] = baseURL
+				info["maskedApiKey"] = maskKeyString(tok)
+				info["hasKey"] = configured
+				info["hasSecret"] = env != ""
+				info["savedSecret"] = env
 				provList = append(provList, info)
 			case "BINANCE":
 				info["name"] = "Binance Public Spot & Futures"
 				info["type"] = "crypto"
 				info["latencyMs"] = 35
+				info["docUrl"] = "https://github.com/ordercraft-hq/terminal/blob/main/docs/provider-guide.md"
+				env := "global"
+				if s.binanceProv != nil && s.binanceProv.IsUS() {
+					env = "us"
+				}
+				baseURL := ""
+				if s.binanceProv != nil {
+					baseURL = s.binanceProv.BaseURL()
+				}
+				if rec.EndpointURL != "" {
+					baseURL = rec.EndpointURL
+				}
+				info["accountId"] = rec.AccountID
+				info["endpointUrl"] = baseURL
+				info["maskedApiKey"] = maskKeyString(rec.APIKey)
+				info["hasKey"] = rec.APIKey != ""
+				info["hasSecret"] = env != ""
+				info["savedSecret"] = env
 				provList = append(provList, info)
 			case "BYBIT":
 				info["name"] = "Bybit v5 Public & Derivatives"
 				info["type"] = "crypto"
 				info["latencyMs"] = 42
+				info["docUrl"] = "https://github.com/ordercraft-hq/terminal/blob/main/docs/provider-guide.md"
+				baseURL := ""
+				if s.bybitProv != nil {
+					baseURL = s.bybitProv.BaseURL()
+				}
+				if rec.EndpointURL != "" {
+					baseURL = rec.EndpointURL
+				}
+				env := rec.APISecret
+				if env == "" {
+					env = "live"
+				}
+				info["accountId"] = rec.AccountID
+				info["endpointUrl"] = baseURL
+				info["maskedApiKey"] = maskKeyString(rec.APIKey)
+				info["hasKey"] = rec.APIKey != ""
+				info["hasSecret"] = env != ""
+				info["savedSecret"] = env
 				provList = append(provList, info)
 			case "COINBASE":
 				info["name"] = "Coinbase Advanced (Spot & Perpetuals)"
 				info["type"] = "crypto"
 				info["latencyMs"] = 48
+				info["docUrl"] = "https://github.com/ordercraft-hq/terminal/blob/main/docs/provider-guide.md"
+				baseURL := ""
+				if s.coinbaseProv != nil {
+					baseURL = s.coinbaseProv.BaseURL()
+				}
+				if rec.EndpointURL != "" {
+					baseURL = rec.EndpointURL
+				}
+				env := rec.APISecret
+				if env == "" {
+					env = "live"
+				}
+				info["accountId"] = rec.AccountID
+				info["endpointUrl"] = baseURL
+				info["maskedApiKey"] = maskKeyString(rec.APIKey)
+				info["hasKey"] = rec.APIKey != ""
+				info["hasSecret"] = env != ""
+				info["savedSecret"] = env
 				provList = append(provList, info)
 			case "ALPACA":
 				info["name"] = "Alpaca Markets (US Equities & Crypto)"
@@ -1217,11 +1578,58 @@ func (s *Server) handleProvidersStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Include disabled built-in providers back in Supported Integrations so users can re-enable or configure them
+	builtInMeta := []struct {
+		id       string
+		name     string
+		category string
+		authType string
+		dataTier string
+		defEnv   string
+		defURL   string
+	}{
+		{"DATABRIDGE", "DataBridge (Level 2 Orderflow Bridge)", "Futures & L2 Bridge", "Endpoint URL / Optional Token", "L2", "live", "http://127.0.0.1:8088"},
+		{"BINANCE", "Binance Public Spot & Futures", "Crypto Exchange", "Public Stream / Optional Key", "L1", "global", "https://api.binance.com"},
+		{"BYBIT", "Bybit v5 Public & Derivatives", "Crypto Derivatives", "Public Stream / Optional Key", "L1", "live", "https://api.bybit.com"},
+		{"COINBASE", "Coinbase Advanced (Spot & Perpetuals)", "Crypto Exchange", "Public Stream / Optional Key", "L1", "live", "https://api.exchange.coinbase.com"},
+	}
+	s.provMu.RLock()
+	for _, meta := range builtInMeta {
+		if !s.disabledProviders[meta.id] {
+			continue
+		}
+		rec, _ := loadProviderRecord(r.Context(), s.storage, meta.id)
+		endpoint := rec.EndpointURL
+		if endpoint == "" {
+			endpoint = meta.defURL
+		}
+		env := rec.APISecret
+		if env == "" {
+			env = meta.defEnv
+		}
+		availList = append(availList, map[string]interface{}{
+			"id":           meta.id,
+			"name":         meta.name,
+			"category":     meta.category,
+			"authType":     meta.authType,
+			"status":       "available",
+			"dataTier":     meta.dataTier,
+			"docUrl":       "https://github.com/ordercraft-hq/terminal/blob/main/docs/provider-guide.md",
+			"accountId":    rec.AccountID,
+			"endpointUrl":  endpoint,
+			"maskedApiKey": maskKeyString(rec.APIKey),
+			"hasKey":       rec.APIKey != "",
+			"hasSecret":    env != "",
+			"savedSecret":  env,
+		})
+	}
+	s.provMu.RUnlock()
+
 	availList = append(availList, twelveItem, ibkrItem)
 
-	// Sort providers for deterministic UI ordering: BINANCE, BYBIT, COINBASE, ALPACA, OANDA, etc.
+	// Sort providers for deterministic UI ordering: DATABRIDGE, BINANCE, BYBIT, COINBASE, ALPACA, OANDA, etc.
 	sort.Slice(provList, func(i, j int) bool {
-		order := map[string]int{"BINANCE": 1, "BYBIT": 2, "COINBASE": 3, "ALPACA": 4, "OANDA": 5}
+		order := map[string]int{"DATABRIDGE": 0, "BINANCE": 1, "BYBIT": 2, "COINBASE": 3, "ALPACA": 4, "OANDA": 5}
 		idI := provList[i]["id"].(string)
 		idJ := provList[j]["id"].(string)
 		oI, okI := order[idI]
@@ -1265,10 +1673,52 @@ func maskKeyString(s string) string {
 }
 
 type ProviderConfigureRequest struct {
-	Provider  string `json:"provider"`
-	AccountID string `json:"accountId"`
-	APIKey    string `json:"apiKey"`
-	APISecret string `json:"apiSecret"`
+	Provider    string `json:"provider"`
+	AccountID   string `json:"accountId"`
+	APIKey      string `json:"apiKey"`
+	APISecret   string `json:"apiSecret"`
+	EndpointURL string `json:"endpointUrl,omitempty"`
+}
+
+func validateProviderEndpointURL(raw string) (string, error) {
+	clean := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if clean == "" {
+		return "", nil
+	}
+	u, err := url.Parse(clean)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("invalid endpointUrl: expected http:// or https:// URL")
+	}
+	return clean, nil
+}
+
+func (s *Server) registerBuiltInProvider(provID string) {
+	if s.coordinator == nil {
+		return
+	}
+	switch provID {
+	case "DATABRIDGE":
+		if s.bridgeProv != nil {
+			s.coordinator.RegisterProvider(s.bridgeProv)
+			s.coordinator.RegisterAlias("BRIDGE", s.bridgeProv.Name())
+			s.coordinator.RegisterAlias("L2FEED", s.bridgeProv.Name())
+			s.bridgeProv.SetEnabled(true)
+		}
+	case "BINANCE":
+		if s.binanceProv != nil {
+			s.coordinator.RegisterProvider(s.binanceProv)
+		}
+	case "BYBIT":
+		if s.bybitProv != nil {
+			s.coordinator.RegisterProvider(s.bybitProv)
+		}
+	case "COINBASE":
+		if s.coinbaseProv != nil {
+			s.coordinator.RegisterProvider(s.coinbaseProv)
+			s.coordinator.RegisterAlias("COINBASEPRO", "COINBASE")
+			s.coordinator.RegisterAlias("GDAX", "COINBASE")
+		}
+	}
 }
 
 func (s *Server) handleProviderConfigure(w http.ResponseWriter, r *http.Request) {
@@ -1289,12 +1739,7 @@ func (s *Server) handleProviderConfigure(w http.ResponseWriter, r *http.Request)
 		provID := strings.ToUpper(strings.TrimSpace(req.Provider))
 
 		// Check for existing stored credentials so unedited/masked fields are preserved
-		var existing ProviderConfigureRequest
-		if s.storage != nil {
-			if raw, err := s.storage.GetAPIKey(r.Context(), provID); err == nil && raw != "" {
-				_ = json.Unmarshal([]byte(raw), &existing)
-			}
-		}
+		existing, _ := loadProviderRecord(r.Context(), s.storage, provID)
 
 		// Also check in-memory providers as fallback for existing credentials
 		if provID == "ALPACA" && s.alpacaProv != nil {
@@ -1316,30 +1761,57 @@ func (s *Server) handleProviderConfigure(w http.ResponseWriter, r *http.Request)
 			if existing.APISecret == "" {
 				existing.APISecret = env
 			}
+		} else if provID == "DATABRIDGE" && s.bridgeProv != nil {
+			acc, tok, env, baseURL, _ := s.bridgeProv.RawConfig()
+			if existing.AccountID == "" {
+				existing.AccountID = acc
+			}
+			if existing.APIKey == "" {
+				existing.APIKey = tok
+			}
+			if existing.APISecret == "" {
+				existing.APISecret = env
+			}
+			if existing.EndpointURL == "" {
+				existing.EndpointURL = baseURL
+			}
 		}
 
 		accountID := strings.TrimSpace(req.AccountID)
-		if accountID == "" && existing.AccountID != "" {
+		if accountID == "" && existing.AccountID != "" && (provID == "OANDA" || provID == "ALPACA") {
 			accountID = existing.AccountID
 		}
 
 		apiKey := strings.TrimSpace(req.APIKey)
-		// If apiKey is empty or contains masked bullets "•", preserve existing real key
-		if (apiKey == "" || strings.Contains(apiKey, "•")) && existing.APIKey != "" {
+		// If apiKey contains masked bullets "•" (or blank when already set on OANDA/ALPACA), preserve existing real key
+		if strings.Contains(apiKey, "•") && existing.APIKey != "" {
+			apiKey = existing.APIKey
+		} else if apiKey == "" && existing.APIKey != "" && (provID == "ALPACA" || provID == "OANDA") {
 			apiKey = existing.APIKey
 		}
 
 		apiSecret := strings.TrimSpace(req.APISecret)
-		// If apiSecret is empty or contains masked bullets "•", preserve existing real secret
+		// If apiSecret contains masked bullets "•" (or blank), preserve existing real secret
 		if (apiSecret == "" || strings.Contains(apiSecret, "•")) && existing.APISecret != "" {
 			apiSecret = existing.APISecret
 		}
 
-		saved := ProviderConfigureRequest{
-			Provider:  provID,
-			AccountID: accountID,
-			APIKey:    apiKey,
-			APISecret: apiSecret,
+		endpointURL, err := validateProviderEndpointURL(req.EndpointURL)
+		if err != nil {
+			http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusBadRequest)
+			return
+		}
+		if endpointURL == "" {
+			endpointURL = existing.EndpointURL
+		}
+
+		saved := providerConfigRecord{
+			Provider:    provID,
+			AccountID:   accountID,
+			APIKey:      apiKey,
+			APISecret:   apiSecret,
+			EndpointURL: endpointURL,
+			Disabled:    false,
 		}
 
 		switch provID {
@@ -1347,9 +1819,8 @@ func (s *Server) handleProviderConfigure(w http.ResponseWriter, r *http.Request)
 			if s.alpacaProv != nil {
 				s.alpacaProv.SetCredentials(apiKey, apiSecret)
 			}
-			if s.storage != nil {
-				keyData, _ := json.Marshal(saved)
-				_ = s.storage.SaveAPIKey(r.Context(), "ALPACA", string(keyData))
+			if err := saveProviderRecord(r.Context(), s.storage, saved); err != nil {
+				log.Printf("[Server] Failed to persist ALPACA credentials: %v\n", err)
 			}
 		case "OANDA":
 			envLower := strings.ToLower(strings.TrimSpace(apiSecret))
@@ -1364,11 +1835,69 @@ func (s *Server) handleProviderConfigure(w http.ResponseWriter, r *http.Request)
 			if s.oandaProv != nil {
 				s.oandaProv.SetCredentials(accountID, apiKey, envLower)
 			}
-			if s.storage != nil {
-				keyData, _ := json.Marshal(saved)
-				if err := s.storage.SaveAPIKey(r.Context(), "OANDA", string(keyData)); err != nil {
-					log.Printf("[Server] Failed to persist OANDA credentials: %v\n", err)
+			if err := saveProviderRecord(r.Context(), s.storage, saved); err != nil {
+				log.Printf("[Server] Failed to persist OANDA credentials: %v\n", err)
+			}
+		case "DATABRIDGE":
+			if s.bridgeProv != nil {
+				if err := s.bridgeProv.SetConfig(accountID, apiKey, apiSecret, endpointURL); err != nil {
+					http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusBadRequest)
+					return
 				}
+				_, _, normalizedEnv, normalizedURL, _ := s.bridgeProv.RawConfig()
+				saved.APISecret = normalizedEnv
+				saved.EndpointURL = normalizedURL
+			}
+			s.provMu.Lock()
+			delete(s.disabledProviders, provID)
+			s.provMu.Unlock()
+			s.registerBuiltInProvider(provID)
+			if err := saveProviderRecord(r.Context(), s.storage, saved); err != nil {
+				log.Printf("[Server] Failed to persist DataBridge config: %v\n", err)
+			}
+		case "BINANCE":
+			envLower := strings.ToLower(strings.TrimSpace(apiSecret))
+			if envLower != "us" {
+				envLower = "global"
+			}
+			saved.APISecret = envLower
+			if s.binanceProv != nil {
+				s.binanceProv.SetEnvironment(envLower)
+				if endpointURL != "" {
+					s.binanceProv.SetBaseURL(endpointURL)
+				}
+				saved.EndpointURL = s.binanceProv.BaseURL()
+			}
+			s.provMu.Lock()
+			delete(s.disabledProviders, provID)
+			s.provMu.Unlock()
+			s.registerBuiltInProvider(provID)
+			if err := saveProviderRecord(r.Context(), s.storage, saved); err != nil {
+				log.Printf("[Server] Failed to persist BINANCE config: %v\n", err)
+			}
+		case "BYBIT", "COINBASE":
+			envLower := strings.ToLower(strings.TrimSpace(apiSecret))
+			if envLower == "" {
+				envLower = "live"
+			}
+			saved.APISecret = envLower
+			if provID == "BYBIT" && s.bybitProv != nil {
+				if endpointURL != "" {
+					s.bybitProv.SetBaseURL(endpointURL)
+				}
+				saved.EndpointURL = s.bybitProv.BaseURL()
+			} else if provID == "COINBASE" && s.coinbaseProv != nil {
+				if endpointURL != "" {
+					s.coinbaseProv.SetBaseURL(endpointURL)
+				}
+				saved.EndpointURL = s.coinbaseProv.BaseURL()
+			}
+			s.provMu.Lock()
+			delete(s.disabledProviders, provID)
+			s.provMu.Unlock()
+			s.registerBuiltInProvider(provID)
+			if err := saveProviderRecord(r.Context(), s.storage, saved); err != nil {
+				log.Printf("[Server] Failed to persist %s config: %v\n", provID, err)
 			}
 		case "TWELVEDATA", "IBKR":
 			http.Error(w, fmt.Sprintf(`{"error":"%s feed adapter is in development for an upcoming release"}`, provID), http.StatusBadRequest)
@@ -1388,13 +1917,43 @@ func (s *Server) handleProviderConfigure(w http.ResponseWriter, r *http.Request)
 
 	if r.Method == http.MethodDelete {
 		provID := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("provider")))
-		if provID == "ALPACA" && s.alpacaProv != nil {
-			s.alpacaProv.SetCredentials("", "")
-		} else if provID == "OANDA" && s.oandaProv != nil {
-			s.oandaProv.SetCredentials("", "", "")
+		if provID == "" {
+			http.Error(w, `{"error":"provider query parameter is required"}`, http.StatusBadRequest)
+			return
 		}
-		if s.storage != nil {
-			_ = s.storage.DeleteAPIKey(r.Context(), provID)
+		switch provID {
+		case "ALPACA":
+			if s.alpacaProv != nil {
+				s.alpacaProv.SetCredentials("", "")
+			}
+			if s.storage != nil {
+				_ = s.storage.DeleteAPIKey(r.Context(), provID)
+			}
+		case "OANDA":
+			if s.oandaProv != nil {
+				s.oandaProv.SetCredentials("", "", "")
+			}
+			if s.storage != nil {
+				_ = s.storage.DeleteAPIKey(r.Context(), provID)
+			}
+		case "DATABRIDGE", "BINANCE", "BYBIT", "COINBASE":
+			if provID == "DATABRIDGE" && s.bridgeProv != nil {
+				s.bridgeProv.SetEnabled(false)
+			}
+			if s.coordinator != nil {
+				s.coordinator.UnregisterProvider(provID)
+			}
+			s.provMu.Lock()
+			s.disabledProviders[provID] = true
+			s.provMu.Unlock()
+			existing, _ := loadProviderRecord(r.Context(), s.storage, provID)
+			existing.Provider = provID
+			existing.APIKey = ""
+			existing.Disabled = true
+			_ = saveProviderRecord(r.Context(), s.storage, existing)
+		default:
+			http.Error(w, `{"error":"unsupported provider"}`, http.StatusBadRequest)
+			return
 		}
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"s":        "ok",
@@ -1481,7 +2040,7 @@ func (s *Server) Version() string {
 	if s.version != "" {
 		return s.version
 	}
-	return "v0.3.0"
+	return "v0.4.0"
 }
 
 func isAllowedHost(hostHeader string) bool {

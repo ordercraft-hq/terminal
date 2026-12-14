@@ -771,7 +771,8 @@ class FootprintRenderer implements IPrimitivePaneRenderer {
       for (let k = 0; k < visibleBars.length; k++) {
         const { bar, x } = visibleBars[k];
 
-        // Determine local bar spacing from adjacent visible bars or nominal spacing
+        // Determine local bar spacing from adjacent visible bars capped by nominal barSpacing
+        // so gaps or freshly opened tip bars never inflate barWidth beyond a single slot.
         const prevX = k > 0 ? visibleBars[k - 1].x : null;
         const nextX = k < visibleBars.length - 1 ? visibleBars[k + 1].x : null;
         let localSpacing = nominalSpacing;
@@ -781,6 +782,9 @@ class FootprintRenderer implements IPrimitivePaneRenderer {
           localSpacing = x - prevX;
         } else if (nextX !== null) {
           localSpacing = nextX - x;
+        }
+        if (nominalSpacing > 0 && localSpacing > nominalSpacing) {
+          localSpacing = nominalSpacing;
         }
         if (!Number.isFinite(localSpacing) || localSpacing <= 0) {
           localSpacing = nominalSpacing;

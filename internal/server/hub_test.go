@@ -304,3 +304,126 @@ func TestStreamHubConcurrentBroadcastSubscribeAndSessionUpdate(t *testing.T) {
 		t.Fatalf("expected shared indicator session to close when last subscriber unsubscribed, got %d", closes)
 	}
 }
+
+type mockL2SyncProvider struct {
+	raceTestProvider
+	histCandle  datafeed.Candle
+	syncedMu    sync.Mutex
+	syncedCalls []datafeed.Candle
+}
+
+func (m *mockL2SyncProvider) Name() string                  { return "L2TEST" }
+func (m *mockL2SyncProvider) GetDataTier() datafeed.DataTier { return datafeed.DataTierL2 }
+func (m *mockL2SyncProvider) GetHistory(ctx context.Context, symbol, resolution string, from, to int64, count int) ([]datafeed.Candle, error) {
+	return []datafeed.Candle{m.histCandle}, nil
+}
+func (m *mockL2SyncProvider) SubscribeTicks(ctx context.Context, symbol string, onTick func(t datafeed.TickData)) error {
+	return nil
+}
+func (m *mockL2SyncProvider) UnsubscribeTicks(symbol string) error { return nil }
+func (m *mockL2SyncProvider) SubscribeDepth(ctx context.Context, symbol string, onDepth func(d datafeed.OrderBookDepth)) error {
+	return nil
+}
+func (m *mockL2SyncProvider) UnsubscribeDepth(symbol string) error { return nil }
+func (m *mockL2SyncProvider) GetFootprintHistory(ctx context.Context, symbol, resolution string, from, to int64, count int) ([]datafeed.FootprintBar, error) {
+	return nil, nil
+}
+func (m *mockL2SyncProvider) SubscribeFootprint(ctx context.Context, symbol, resolution string, onFootprint func(f datafeed.FootprintBar)) error {
+	return nil
+}
+func (m *mockL2SyncProvider) UnsubscribeFootprint(symbol, resolution string) error { return nil }
+func (m *mockL2SyncProvider) SyncCandle(symbol, resolution string, candle datafeed.Candle) {
+	m.syncedMu.Lock()
+	m.syncedCalls = append(m.syncedCalls, candle)
+	m.syncedMu.Unlock()
+}
+
+func TestStreamHubPreservesAuthoritativeOpenAcrossFootprintAndSyncsL2(t *testing.T) {
+	coord := datafeed.NewCoordinator()
+	barTime := int64(1700000100)
+	prov := &mockL2SyncProvider{
+		histCandle: datafeed.Candle{
+			Time:   barTime,
+			Open:   26700.00,
+			High:   26702.00,
+			Low:    26694.00,
+			Close:  26696.00,
+			Volume: 30,
+		},
+	}
+	coord.RegisterProvider(prov)
+
+	hub := NewStreamHub(coord)
+	defer hub.Close()
+
+	cl := &HubClient{
+		hub:              hub,
+		subs:             make(map[string]bool),
+		indicatorSubs:    make(map[string]IndicatorSession),
+		indicatorConfigs: make(map[string][]wickra.EvalIndicatorInstance),
+		send:             make(chan []byte, 32),
+		done:             make(chan struct{}),
+	}
+	hub.mu.Lock()
+	hub.clients[cl] = true
+	hub.mu.Unlock()
+
+	hub.subscribe(cl, "L2TEST:ENQZ26", "5m")
+	hub.subscribeFootprint(cl, "L2TEST:ENQZ26", "5m")
+
+	// Wait briefly for async L2CandleSyncer seed from provider history on timeframe switch
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		prov.syncedMu.Lock()
+		n := len(prov.syncedCalls)
+		prov.syncedMu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	prov.syncedMu.Lock()
+	if len(prov.syncedCalls) == 0 || prov.syncedCalls[0].Open != 26700.00 {
+		prov.syncedMu.Unlock()
+		t.Fatalf("expected SyncCandle seeded with open 26700.00 on subscribe, got %+v", prov.syncedCalls)
+	}
+	prov.syncedMu.Unlock()
+
+	// Broadcast authoritative L1 candle, then an unseeded footprint frame with stale tick open
+	hub.Broadcast("L2TEST:ENQZ26", "5m", prov.histCandle)
+	hub.BroadcastFootprint("L2TEST:ENQZ26", "5m", datafeed.FootprintBar{
+		Time:       barTime,
+		Resolution: "5m",
+		Candle: datafeed.Candle{
+			Time:   barTime,
+			Open:   26695.50,
+			High:   26703.00,
+			Low:    26693.50,
+			Close:  26701.00,
+			Volume: 35,
+		},
+	})
+
+	var fpOpen float64
+	readDeadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(readDeadline) {
+		select {
+		case raw := <-cl.send:
+			var msg struct {
+				Type      string                `json:"type"`
+				Footprint datafeed.FootprintBar `json:"footprint"`
+			}
+			if json.Unmarshal(raw, &msg) == nil && msg.Type == "footprint" {
+				fpOpen = msg.Footprint.Candle.Open
+			}
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+		if fpOpen != 0 {
+			break
+		}
+	}
+	if fpOpen != 26700.00 {
+		t.Fatalf("expected BroadcastFootprint to preserve authoritative Open 26700.00, got %v", fpOpen)
+	}
+}

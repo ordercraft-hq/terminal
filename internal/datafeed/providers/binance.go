@@ -26,6 +26,7 @@ type BinanceProvider struct {
 	mu            sync.Mutex
 	cancelLoad    context.CancelFunc
 	subs          map[string]binanceSubEntry
+	tickSubs      map[string]binanceTickSubEntry
 	subSeq        uint64
 	symbolsMu     sync.RWMutex
 	cachedSymbols []datafeed.SymbolInfo
@@ -35,6 +36,11 @@ type BinanceProvider struct {
 type binanceSubEntry struct {
 	id     uint64
 	cancel context.CancelFunc
+}
+
+type binanceTickSubEntry struct {
+	cancel    context.CancelFunc
+	listeners map[uint64]func(datafeed.TickData)
 }
 
 func NewBinanceProvider() *BinanceProvider {
@@ -54,7 +60,8 @@ func NewBinanceProvider() *BinanceProvider {
 		baseURL: baseURL,
 		wsHost:  wsHost,
 		isUS:    isUS,
-		subs:    make(map[string]binanceSubEntry),
+		subs:     make(map[string]binanceSubEntry),
+		tickSubs: make(map[string]binanceTickSubEntry),
 	}
 	// Pre-load full instruments dynamically from Binance API asynchronously
 	ctx, cancel := context.WithCancel(context.Background())
@@ -91,8 +98,41 @@ func (b *BinanceProvider) SetBaseURL(url string) {
 		b.cancelLoad()
 		b.cancelLoad = nil
 	}
-	b.baseURL = url
+	b.baseURL = strings.TrimRight(strings.TrimSpace(url), "/")
 	b.mu.Unlock()
+}
+
+// SetEnvironment switches between Binance Global ("global") and Binance.US ("us").
+func (b *BinanceProvider) SetEnvironment(env string) {
+	wantUS := strings.EqualFold(strings.TrimSpace(env), "us")
+	b.mu.Lock()
+	if b.isUS == wantUS {
+		b.mu.Unlock()
+		return
+	}
+	b.isUS = wantUS
+	if wantUS {
+		b.baseURL = "https://api.binance.us"
+		b.wsHost = "stream.binance.us:9443"
+	} else {
+		b.baseURL = "https://api.binance.com"
+		b.wsHost = "stream.binance.com:9443"
+	}
+	if b.cancelLoad != nil {
+		b.cancelLoad()
+		b.cancelLoad = nil
+	}
+	b.mu.Unlock()
+
+	b.symbolsMu.Lock()
+	b.cachedSymbols = nil
+	b.symbolsMu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	b.mu.Lock()
+	b.cancelLoad = cancel
+	b.mu.Unlock()
+	go b.loadInstruments(ctx)
 }
 
 // SwitchToUS automatically transitions from Binance Global to Binance.US upon geo-restriction (HTTP 451/403).
@@ -553,6 +593,295 @@ func (b *BinanceProvider) runStream(ctx context.Context, symbol, interval string
 					Volume: vol,
 				}
 				onCandle(candle)
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+type binanceAggTrade struct {
+	AggID        int64  `json:"a"`
+	Price        string `json:"p"`
+	Qty          string `json:"q"`
+	FirstTradeID int64  `json:"f"`
+	LastTradeID  int64  `json:"l"`
+	TimeMs       int64  `json:"T"`
+	IsBuyerMaker bool   `json:"m"`
+}
+
+type binanceAggTradeWs struct {
+	EventType    string `json:"e"`
+	EventTime    int64  `json:"E"`
+	Symbol       string `json:"s"`
+	AggID        int64  `json:"a"`
+	Price        string `json:"p"`
+	Qty          string `json:"q"`
+	TradeTimeMs  int64  `json:"T"`
+	IsBuyerMaker bool   `json:"m"`
+}
+
+// GetTickHistory retrieves historical aggregated trades from Binance /api/v3/aggTrades.
+func (b *BinanceProvider) GetTickHistory(ctx context.Context, symbol string, from, to int64, limit int) ([]datafeed.TickData, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cleanSymbol := symbol
+	if parts := strings.Split(symbol, ":"); len(parts) == 2 {
+		cleanSymbol = parts[1]
+	}
+	cleanSymbol = strings.ToUpper(strings.TrimSpace(cleanSymbol))
+	if cleanSymbol == "" {
+		return []datafeed.TickData{}, nil
+	}
+
+	if limit <= 0 {
+		limit = 1000
+	}
+	if limit > 5000 {
+		limit = 5000
+	}
+
+	var all []datafeed.TickData
+	// Binance /api/v3/aggTrades returns at most 1000 records per call.
+	// If startTime/endTime aren't provided, a single call returns the latest up to 1000 aggTrades.
+	// If from & to are provided (or limit > 1000), paginate backwards from curTo using fromId/endTime.
+	curToMs := to * 1000
+	fromMs := from * 1000
+	useWindow := from > 0 && to > 0 && to > from
+	remaining := limit
+
+	for remaining > 0 {
+		batch := remaining
+		if batch > 1000 {
+			batch = 1000
+		}
+
+		params := url.Values{}
+		params.Set("symbol", cleanSymbol)
+		params.Set("limit", strconv.Itoa(batch))
+		if useWindow {
+			// Window mode: walk forward from fromMs or step backward via endTime
+			params.Set("endTime", strconv.FormatInt(curToMs, 10))
+			if fromMs > 0 {
+				winStart := curToMs - 3600*1000 // Binance requires startTime..endTime <= 1h when both are supplied
+				if fromMs > winStart {
+					winStart = fromMs
+				}
+				params.Set("startTime", strconv.FormatInt(winStart, 10))
+			}
+		} else if curToMs > 0 {
+			params.Set("endTime", strconv.FormatInt(curToMs, 10))
+		}
+
+		reqURL := fmt.Sprintf("%s/api/v3/aggTrades?%s", b.BaseURL(), params.Encode())
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := b.client.Do(req)
+		if err != nil {
+			if len(all) > 0 {
+				break
+			}
+			return nil, err
+		}
+
+		if (resp.StatusCode == http.StatusUnavailableForLegalReasons || resp.StatusCode == http.StatusForbidden) && !strings.Contains(reqURL, "api.binance.us") {
+			resp.Body.Close()
+			b.SwitchToUS()
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			if len(all) > 0 {
+				break
+			}
+			return nil, fmt.Errorf("binance aggTrades returned HTTP %d", resp.StatusCode)
+		}
+
+		var raw []binanceAggTrade
+		decErr := json.NewDecoder(resp.Body).Decode(&raw)
+		resp.Body.Close()
+		if decErr != nil {
+			return nil, decErr
+		}
+		if len(raw) == 0 {
+			break
+		}
+
+		chunk := make([]datafeed.TickData, 0, len(raw))
+		for _, r := range raw {
+			pVal, pErr := strconv.ParseFloat(r.Price, 64)
+			qVal, qErr := strconv.ParseFloat(r.Qty, 64)
+			if pErr != nil || qErr != nil || qVal <= 0 {
+				continue
+			}
+			side := datafeed.TickSideBuy
+			if r.IsBuyerMaker {
+				side = datafeed.TickSideSell
+			}
+			chunk = append(chunk, datafeed.TickData{
+				Time:     r.TimeMs / 1000,
+				TimeNano: r.TimeMs * 1_000_000,
+				Price:    pVal,
+				Volume:   qVal,
+				Side:     side,
+				Symbol:   "BINANCE:" + cleanSymbol,
+				TradeID:  strconv.FormatInt(r.AggID, 10),
+			})
+		}
+
+		if len(chunk) == 0 {
+			break
+		}
+		all = append(chunk, all...)
+		remaining -= len(chunk)
+
+		if len(raw) < batch || (!useWindow && to <= 0) {
+			break
+		}
+		earliestMs := raw[0].TimeMs
+		if useWindow && earliestMs <= fromMs {
+			break
+		}
+		if curToMs > 0 && earliestMs-1 >= curToMs {
+			break
+		}
+		curToMs = earliestMs - 1
+	}
+
+	if limit > 0 && len(all) > limit {
+		all = all[len(all)-limit:]
+	}
+	return all, nil
+}
+
+// SubscribeTicks streams real-time aggregated execution trades via Binance @aggTrade WebSocket.
+func (b *BinanceProvider) SubscribeTicks(ctx context.Context, symbol string, onTick func(t datafeed.TickData)) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cleanSymbol := symbol
+	if parts := strings.Split(symbol, ":"); len(parts) == 2 {
+		cleanSymbol = parts[1]
+	}
+	cleanSymbol = strings.ToUpper(strings.TrimSpace(cleanSymbol))
+	if cleanSymbol == "" || onTick == nil {
+		return nil
+	}
+
+	b.mu.Lock()
+	if b.tickSubs == nil {
+		b.tickSubs = make(map[string]binanceTickSubEntry)
+	}
+	b.subSeq++
+	listenerID := b.subSeq
+	entry, exists := b.tickSubs[cleanSymbol]
+	if !exists {
+		subCtx, cancel := context.WithCancel(context.Background())
+		entry = binanceTickSubEntry{
+			cancel:    cancel,
+			listeners: make(map[uint64]func(datafeed.TickData)),
+		}
+		b.tickSubs[cleanSymbol] = entry
+		go b.runAggTradeStream(subCtx, cleanSymbol)
+	}
+	entry.listeners[listenerID] = onTick
+	b.mu.Unlock()
+	return nil
+}
+
+// UnsubscribeTicks stops real-time @aggTrade WebSocket streaming for the given symbol.
+func (b *BinanceProvider) UnsubscribeTicks(symbol string) error {
+	cleanSymbol := symbol
+	if parts := strings.Split(symbol, ":"); len(parts) == 2 {
+		cleanSymbol = parts[1]
+	}
+	cleanSymbol = strings.ToUpper(strings.TrimSpace(cleanSymbol))
+
+	b.mu.Lock()
+	if entry, ok := b.tickSubs[cleanSymbol]; ok {
+		entry.cancel()
+		delete(b.tickSubs, cleanSymbol)
+	}
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *BinanceProvider) runAggTradeStream(ctx context.Context, symbol string) {
+	backoff := 1 * time.Second
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		wsURL := fmt.Sprintf("wss://%s/ws/%s@aggTrade", b.WSHost(), url.PathEscape(strings.ToLower(symbol)))
+		conn, _, err := websocket.Dial(ctx, wsURL, nil)
+		if err != nil {
+			if (strings.Contains(err.Error(), "451") || strings.Contains(err.Error(), "403")) && strings.Contains(wsURL, "binance.com") {
+				b.SwitchToUS()
+				continue
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+				if backoff < 15*time.Second {
+					backoff *= 2
+				}
+				continue
+			}
+		}
+
+		backoff = 1 * time.Second
+		for {
+			if ctx.Err() != nil {
+				conn.Close(websocket.StatusNormalClosure, "unsubscribed")
+				return
+			}
+			var payload binanceAggTradeWs
+			if err := wsjson.Read(ctx, conn, &payload); err != nil {
+				conn.Close(websocket.StatusAbnormalClosure, "read error")
+				break
+			}
+			if payload.TradeTimeMs <= 0 || payload.Price == "" {
+				continue
+			}
+			pVal, pErr := strconv.ParseFloat(payload.Price, 64)
+			qVal, qErr := strconv.ParseFloat(payload.Qty, 64)
+			if pErr != nil || qErr != nil || qVal <= 0 {
+				continue
+			}
+			side := datafeed.TickSideBuy
+			if payload.IsBuyerMaker {
+				side = datafeed.TickSideSell
+			}
+			tick := datafeed.TickData{
+				Time:     payload.TradeTimeMs / 1000,
+				TimeNano: payload.TradeTimeMs * 1_000_000,
+				Price:    pVal,
+				Volume:   qVal,
+				Side:     side,
+				Symbol:   "BINANCE:" + symbol,
+				TradeID:  strconv.FormatInt(payload.AggID, 10),
+			}
+
+			b.mu.Lock()
+			var cbs []func(datafeed.TickData)
+			if entry, ok := b.tickSubs[symbol]; ok {
+				cbs = make([]func(datafeed.TickData), 0, len(entry.listeners))
+				for _, cb := range entry.listeners {
+					cbs = append(cbs, cb)
+				}
+			}
+			b.mu.Unlock()
+
+			for _, cb := range cbs {
+				cb(tick)
 			}
 		}
 

@@ -34,6 +34,39 @@ export interface FootprintBar {
   levels: FootprintPriceLevel[];
 }
 
+export interface OrderBookLevel {
+  price: number;
+  size: number;
+}
+
+export interface TickData {
+  time: number;       // Unix timestamp in seconds (UTC)
+  time_nano?: number; // Unix timestamp in nanoseconds (UTC)
+  price: number;
+  volume: number;
+  side: 'buy' | 'sell' | 'unknown' | string;
+  symbol?: string;
+  trade_id?: string;
+  order_id?: string;
+}
+
+export interface OrderBookDepth {
+  symbol: string;
+  time: number;
+  time_ms?: number;
+  bids: OrderBookLevel[];
+  asks: OrderBookLevel[];
+}
+
+export interface HeatmapHistoryResponse {
+  s?: string;
+  symbol: string;
+  server_time_ms: number;
+  depths: OrderBookDepth[];
+  ticks: TickData[];
+  candles: Candle[];
+}
+
 export interface SymbolInfo {
   symbol: string;
   full_symbol: string;
@@ -129,10 +162,14 @@ export interface ProviderInfo {
   supportedIntervals?: string[];
   docUrl?: string;
   accountId?: string;
+  endpointUrl?: string;
   maskedApiKey?: string;
   hasKey?: boolean;
   hasSecret?: boolean;
   savedSecret?: string;
+  editable?: boolean;
+  deletable?: boolean;
+  authError?: string;
 }
 
 export interface IntegrationInfo {
@@ -144,10 +181,12 @@ export interface IntegrationInfo {
   dataTier?: 'L1' | 'L2' | string;
   docUrl?: string;
   accountId?: string;
+  endpointUrl?: string;
   maskedApiKey?: string;
   hasKey?: boolean;
   hasSecret?: boolean;
   savedSecret?: string;
+  authError?: string;
 }
 
 export interface ProvidersStatusResponse {
@@ -160,6 +199,7 @@ export interface ProviderConfigurePayload {
   accountId?: string;
   apiKey?: string;
   apiSecret?: string;
+  endpointUrl?: string;
 }
 
 export interface WatchlistQuoteItem {
@@ -402,7 +442,7 @@ export class TransportClient {
     } catch {
       // Fallback to default version
     }
-    return 'v0.3.0';
+    return 'v0.4.0';
   }
 
   async getServerTime(signal?: AbortSignal): Promise<ServerTimeResponse> {
@@ -501,7 +541,14 @@ export class TransportClient {
 
     const res = await fetch(`${this.apiBase}/datafeed/candles?${params.toString()}`, { signal });
     if (!res.ok) {
-      throw new Error(`Failed to fetch candles: ${res.statusText}`);
+      let detail = res.statusText;
+      try {
+        const errBody = (await res.json()) as { error?: string };
+        if (errBody?.error) detail = errBody.error;
+      } catch {
+        // Ignore parse failure and fall back to statusText
+      }
+      throw new Error(`Failed to fetch candles: ${detail}`);
     }
     const data = (await res.json()) as { candles?: Candle[] };
     return data.candles || [];
@@ -531,6 +578,83 @@ export class TransportClient {
     return data.bars || [];
   }
 
+  async fetchDepth(
+    symbol: string,
+    levels = 20,
+    signal?: AbortSignal
+  ): Promise<OrderBookDepth> {
+    const params = new URLSearchParams({
+      symbol,
+      levels: levels.toString(),
+    });
+    const res = await fetch(`${this.apiBase}/datafeed/depth?${params.toString()}`, { signal });
+    if (!res.ok) {
+      throw new Error(`Failed to fetch depth: ${res.statusText}`);
+    }
+    const data = (await res.json()) as {
+      symbol?: string;
+      time?: number;
+      bids?: OrderBookLevel[];
+      asks?: OrderBookLevel[];
+    };
+    return {
+      symbol: data.symbol || symbol,
+      time: data.time || 0,
+      bids: Array.isArray(data.bids) ? data.bids : [],
+      asks: Array.isArray(data.asks) ? data.asks : [],
+    };
+  }
+
+  async fetchTicks(
+    symbol: string,
+    from?: number,
+    to?: number,
+    count = 5000,
+    signal?: AbortSignal
+  ): Promise<TickData[]> {
+    const params = new URLSearchParams({
+      symbol,
+      count: count.toString(),
+    });
+    if (from) params.set('from', from.toString());
+    if (to) params.set('to', to.toString());
+
+    const res = await fetch(`${this.apiBase}/datafeed/ticks?${params.toString()}`, { signal });
+    if (!res.ok) {
+      throw new Error(`Failed to fetch ticks: ${res.statusText}`);
+    }
+    const data = (await res.json()) as { ticks?: TickData[] };
+    return Array.isArray(data.ticks) ? data.ticks : [];
+  }
+
+  async fetchHeatmapHistory(
+    symbol: string,
+    windowSec = 3600,
+    depthLimit = 7200,
+    tickLimit = 25000,
+    signal?: AbortSignal
+  ): Promise<HeatmapHistoryResponse> {
+    const params = new URLSearchParams({
+      symbol,
+      window: String(Math.max(60, Math.round(windowSec))),
+      depthLimit: String(depthLimit),
+      tickLimit: String(tickLimit),
+    });
+    const res = await fetch(`${this.apiBase}/datafeed/heatmap?${params.toString()}`, { signal });
+    if (!res.ok) {
+      throw new Error(`Failed to fetch heatmap history: ${res.statusText}`);
+    }
+    const data = (await res.json()) as Partial<HeatmapHistoryResponse>;
+    return {
+      s: data.s,
+      symbol: data.symbol || symbol,
+      server_time_ms: data.server_time_ms || Date.now(),
+      depths: Array.isArray(data.depths) ? data.depths : [],
+      ticks: Array.isArray(data.ticks) ? data.ticks : [],
+      candles: Array.isArray(data.candles) ? data.candles : [],
+    };
+  }
+
   async searchSymbols(query: string, signal?: AbortSignal): Promise<SymbolInfo[]> {
     const params = new URLSearchParams({ query });
     const res = await fetch(`${this.apiBase}/datafeed/symbols?${params.toString()}`, { signal });
@@ -558,7 +682,14 @@ export class TransportClient {
       signal,
     });
     if (!res.ok) {
-      throw new Error(`Failed to configure provider: ${res.statusText}`);
+      let detail = res.statusText;
+      try {
+        const body = (await res.json()) as { error?: string };
+        if (body?.error) detail = body.error;
+      } catch {
+        // Fallback to HTTP statusText
+      }
+      throw new Error(`Failed to configure provider: ${detail}`);
     }
   }
 
@@ -573,7 +704,14 @@ export class TransportClient {
       signal,
     });
     if (!res.ok) {
-      throw new Error(`Failed to disconnect provider: ${res.statusText}`);
+      let detail = res.statusText;
+      try {
+        const body = (await res.json()) as { error?: string };
+        if (body?.error) detail = body.error;
+      } catch {
+        // Fallback to HTTP statusText
+      }
+      throw new Error(`Failed to disconnect provider: ${detail}`);
     }
   }
 
@@ -991,6 +1129,8 @@ export class TransportClient {
   private ws: WebSocket | null = null;
   private wsSubscribers: Map<string, Set<LiveKlineSubscriptionEntry>> = new Map();
   private wsFootprintSubscribers: Map<string, Set<(fp: FootprintBar) => void>> = new Map();
+  private wsDepthSubscribers: Map<string, Set<(depth: OrderBookDepth) => void>> = new Map();
+  private wsTickSubscribers: Map<string, Set<(tick: TickData) => void>> = new Map();
   private wsStatusListeners: Set<(connected: boolean) => void> = new Set();
   private isWsConnecting = false;
   private wsReconnectAttempt = 0;
@@ -1000,6 +1140,8 @@ export class TransportClient {
   // High-frequency tick coalescing state
   private pendingCandleTicks: Map<string, Candle[]> = new Map();
   private pendingFootprintTicks: Map<string, FootprintBar[]> = new Map();
+  private pendingDepthTicks: Map<string, OrderBookDepth> = new Map();
+  private pendingTradeTicks: Map<string, TickData[]> = new Map();
   private tickFlushScheduled = false;
   private tickRafId: number | null = null;
 
@@ -1101,6 +1243,48 @@ export class TransportClient {
         }
       }
     }
+
+    if (this.pendingDepthTicks.size > 0) {
+      const entries = Array.from(this.pendingDepthTicks.entries());
+      this.pendingDepthTicks.clear();
+      for (const [sym, depth] of entries) {
+        const subs = this.wsDepthSubscribers.get(sym);
+        if (!subs || subs.size === 0) continue;
+        for (const cb of subs) {
+          cb(depth);
+        }
+      }
+    }
+
+    if (this.pendingTradeTicks.size > 0) {
+      const entries = Array.from(this.pendingTradeTicks.entries());
+      this.pendingTradeTicks.clear();
+      for (const [sym, ticks] of entries) {
+        const subs = this.wsTickSubscribers.get(sym);
+        if (!subs || subs.size === 0) continue;
+        for (const tick of ticks) {
+          for (const cb of subs) {
+            cb(tick);
+          }
+        }
+      }
+    }
+  }
+
+  private enqueueTradeTick(symbol: string, tick: TickData): void {
+    const subs = this.wsTickSubscribers.get(symbol);
+    if (!subs || subs.size === 0) return;
+    for (const cb of subs) {
+      cb(tick);
+    }
+  }
+
+  private enqueueDepthTick(symbol: string, depth: OrderBookDepth): void {
+    const subs = this.wsDepthSubscribers.get(symbol);
+    if (!subs || subs.size === 0) return;
+    for (const cb of subs) {
+      cb(depth);
+    }
   }
 
   private enqueueCandleTick(key: string, candle: Candle): void {
@@ -1156,7 +1340,7 @@ export class TransportClient {
   }
 
   private closeWsIfIdle(): void {
-    if (this.wsSubscribers.size > 0 || this.wsFootprintSubscribers.size > 0) {
+    if (this.wsSubscribers.size > 0 || this.wsFootprintSubscribers.size > 0 || this.wsDepthSubscribers.size > 0 || this.wsTickSubscribers.size > 0) {
       return;
     }
 
@@ -1169,6 +1353,8 @@ export class TransportClient {
     this.wsReconnectAttempt = 0;
     this.pendingCandleTicks.clear();
     this.pendingFootprintTicks.clear();
+    this.pendingDepthTicks.clear();
+    this.pendingTradeTicks.clear();
     this.tickFlushScheduled = false;
     if (this.tickRafId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(this.tickRafId);
@@ -1213,22 +1399,23 @@ export class TransportClient {
         this.startWsHeartbeat();
 
         // Resubscribe to all active topics on connect or reconnect
-        const sentTopics = new Set<string>();
         for (const key of this.wsSubscribers.keys()) {
-          if (sentTopics.has(key)) continue;
-          sentTopics.add(key);
           const [symbol, resolution] = key.split('::');
           if (symbol && resolution) {
             this.sendWsAction('subscribe', symbol, resolution);
           }
         }
         for (const key of this.wsFootprintSubscribers.keys()) {
-          if (sentTopics.has(key)) continue;
-          sentTopics.add(key);
           const [symbol, resolution] = key.split('::');
           if (symbol && resolution) {
-            this.sendWsAction('subscribe', symbol, resolution);
+            this.sendWsAction('subscribe_footprint', symbol, resolution);
           }
+        }
+        for (const sym of this.wsDepthSubscribers.keys()) {
+          this.sendWsDepthAction('subscribe_depth', sym);
+        }
+        for (const sym of this.wsTickSubscribers.keys()) {
+          this.sendWsTickAction('subscribe_ticks', sym);
         }
       };
 
@@ -1240,6 +1427,8 @@ export class TransportClient {
             resolution?: string;
             candle?: Candle;
             footprint?: FootprintBar;
+            depth?: OrderBookDepth;
+            tick?: TickData;
           };
           if (data && data.type === 'candle' && data.candle && data.symbol && data.resolution) {
             const key = `${data.symbol}::${data.resolution}`;
@@ -1247,6 +1436,10 @@ export class TransportClient {
           } else if (data && data.type === 'footprint' && data.footprint && data.symbol && data.resolution) {
             const key = `${data.symbol}::${data.resolution}`;
             this.enqueueFootprintTick(key, data.footprint);
+          } else if (data && data.type === 'depth' && data.depth && data.symbol) {
+            this.enqueueDepthTick(data.symbol, data.depth);
+          } else if (data && data.type === 'tick' && data.tick && data.symbol) {
+            this.enqueueTradeTick(data.symbol, data.tick);
           }
         } catch (e) {
           console.error('[TransportClient WS Message Error]', e);
@@ -1266,7 +1459,7 @@ export class TransportClient {
         this.stopWsHeartbeat();
         this.notifyWsStatus(false);
 
-        if ((this.wsSubscribers.size > 0 || this.wsFootprintSubscribers.size > 0) && !this.reconnectTimer) {
+        if ((this.wsSubscribers.size > 0 || this.wsFootprintSubscribers.size > 0 || this.wsDepthSubscribers.size > 0 || this.wsTickSubscribers.size > 0) && !this.reconnectTimer) {
           const delayMs = computeReconnectDelayMs(this.wsReconnectAttempt);
           this.wsReconnectAttempt++;
           this.reconnectTimer = setTimeout(() => {
@@ -1283,9 +1476,19 @@ export class TransportClient {
     }
   }
 
-  private sendWsAction(action: 'subscribe' | 'unsubscribe', symbol: string, resolution: string): void {
+  private sendWsAction(
+    action: 'subscribe' | 'unsubscribe' | 'subscribe_footprint' | 'unsubscribe_footprint',
+    symbol: string,
+    resolution: string
+  ): void {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ action, symbol, resolution }));
+    }
+  }
+
+  private sendWsDepthAction(action: 'subscribe_depth' | 'unsubscribe_depth', symbol: string): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ action, symbol }));
     }
   }
 
@@ -1318,9 +1521,7 @@ export class TransportClient {
         if (currentSubs.size === 0) {
           this.wsSubscribers.delete(key);
           this.pendingCandleTicks.delete(key);
-          if (!this.wsFootprintSubscribers.has(key)) {
-            this.sendWsAction('unsubscribe', symbol, timeframe);
-          }
+          this.sendWsAction('unsubscribe', symbol, timeframe);
         }
       }
       this.closeWsIfIdle();
@@ -1337,7 +1538,7 @@ export class TransportClient {
     if (!subs) {
       subs = new Set();
       this.wsFootprintSubscribers.set(key, subs);
-      this.sendWsAction('subscribe', symbol, timeframe);
+      this.sendWsAction('subscribe_footprint', symbol, timeframe);
     }
     subs.add(onUpdate);
 
@@ -1350,9 +1551,69 @@ export class TransportClient {
         if (currentSubs.size === 0) {
           this.wsFootprintSubscribers.delete(key);
           this.pendingFootprintTicks.delete(key);
-          if (!this.wsSubscribers.has(key)) {
-            this.sendWsAction('unsubscribe', symbol, timeframe);
-          }
+          this.sendWsAction('unsubscribe_footprint', symbol, timeframe);
+        }
+      }
+      this.closeWsIfIdle();
+    };
+  }
+
+  private sendWsTickAction(action: 'subscribe_ticks' | 'unsubscribe_ticks', symbol: string): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ action, symbol }));
+    }
+  }
+
+  subscribeTicks(
+    symbol: string,
+    onTick: (tick: TickData) => void
+  ): () => void {
+    let subs = this.wsTickSubscribers.get(symbol);
+    if (!subs) {
+      subs = new Set();
+      this.wsTickSubscribers.set(symbol, subs);
+      this.sendWsTickAction('subscribe_ticks', symbol);
+    }
+    subs.add(onTick);
+
+    this.connectWs();
+
+    return () => {
+      const currentSubs = this.wsTickSubscribers.get(symbol);
+      if (currentSubs) {
+        currentSubs.delete(onTick);
+        if (currentSubs.size === 0) {
+          this.wsTickSubscribers.delete(symbol);
+          this.pendingTradeTicks.delete(symbol);
+          this.sendWsTickAction('unsubscribe_ticks', symbol);
+        }
+      }
+      this.closeWsIfIdle();
+    };
+  }
+
+  subscribeDepth(
+    symbol: string,
+    onDepth: (depth: OrderBookDepth) => void
+  ): () => void {
+    let subs = this.wsDepthSubscribers.get(symbol);
+    if (!subs) {
+      subs = new Set();
+      this.wsDepthSubscribers.set(symbol, subs);
+      this.sendWsDepthAction('subscribe_depth', symbol);
+    }
+    subs.add(onDepth);
+
+    this.connectWs();
+
+    return () => {
+      const currentSubs = this.wsDepthSubscribers.get(symbol);
+      if (currentSubs) {
+        currentSubs.delete(onDepth);
+        if (currentSubs.size === 0) {
+          this.wsDepthSubscribers.delete(symbol);
+          this.pendingDepthTicks.delete(symbol);
+          this.sendWsDepthAction('unsubscribe_depth', symbol);
         }
       }
       this.closeWsIfIdle();

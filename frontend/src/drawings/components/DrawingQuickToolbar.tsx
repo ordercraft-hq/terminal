@@ -33,7 +33,7 @@ type QuickToolbarOptions = Omit<TrendlineOptions, 'stats'> &
 
 interface DrawingQuickToolbarProps {
   drawing: UserDrawing;
-  onUpdate: (updates: Partial<UserDrawing>) => void;
+  onUpdate: (updates: Partial<UserDrawing>, skipLastUsed?: boolean) => void;
   onDelete: () => void;
   onDuplicate: () => void;
   onOpenSettings: () => void;
@@ -329,14 +329,19 @@ export const DrawingQuickToolbar: React.FC<DrawingQuickToolbarProps> = ({
             <button
               type="button"
               onClick={() => {
+                drawingTemplateManager.clearLastUsedSettings(drawing.type);
                 const resetDrawing = drawingTemplateManager.resetToDefaults(drawing);
-                onUpdate({
-                  color: resetDrawing.color,
-                  lineWidth: resetDrawing.lineWidth,
-                  lineStyle: resetDrawing.lineStyle,
-                  text: resetDrawing.text,
-                  options: resetDrawing.options,
-                });
+                onUpdate(
+                  {
+                    anchors: resetDrawing.anchors,
+                    color: resetDrawing.color,
+                    lineWidth: resetDrawing.lineWidth,
+                    lineStyle: resetDrawing.lineStyle,
+                    text: resetDrawing.text,
+                    options: resetDrawing.options,
+                  },
+                  true
+                );
                 setShowTemplateMenu(false);
               }}
               className="w-full text-left px-3 py-1.5 hover:bg-[#2a2e39] text-[#d1d4dc] transition-colors cursor-pointer"
@@ -360,6 +365,7 @@ export const DrawingQuickToolbar: React.FC<DrawingQuickToolbarProps> = ({
                     onClick={() => {
                       const updated = drawingTemplateManager.applyTemplate(drawing, tmpl);
                       onUpdate({
+                        anchors: updated.anchors,
                         color: updated.color,
                         lineWidth: updated.lineWidth,
                         lineStyle: updated.lineStyle,

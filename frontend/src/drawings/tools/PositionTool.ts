@@ -163,7 +163,8 @@ export abstract class BasePositionTool extends BaseDrawingTool<PositionOptions> 
     const targetColor = opts.targetColor || 'rgba(8, 153, 129, 0.2)';
     const stopColor = opts.stopColor || 'rgba(242, 54, 69, 0.2)';
     const lineColor = opts.lineColor || '#2a2e39';
-    const lineWidth = opts.lineWidth || 1.5;
+    const lineWidth = opts.lineWidth || drawing.lineWidth || 1.5;
+    const lineStyle = drawing.lineStyle || 'solid';
     const textColor = opts.textColor || '#ffffff';
     const textSize = opts.textSize || 12;
     const compactStats = opts.compactStatsMode !== false;
@@ -188,6 +189,9 @@ export abstract class BasePositionTool extends BaseDrawingTool<PositionOptions> 
     const currency = opts.accountCurrency && opts.accountCurrency !== 'Default' ? opts.accountCurrency : 'USDT';
 
     c.save();
+    if (lineStyle === 'dashed') c.setLineDash([6, 6]);
+    else if (lineStyle === 'dotted') c.setLineDash([2, 4]);
+    else c.setLineDash([]);
 
     // 1. Target (Profit) Zone
     const profitTop = Math.min(yEntry, yTarget);
@@ -214,6 +218,7 @@ export abstract class BasePositionTool extends BaseDrawingTool<PositionOptions> 
     c.moveTo(x1, yEntry);
     c.lineTo(x1 + w, yEntry);
     c.stroke();
+    c.setLineDash([]);
 
     // Ticks & position sizing
     const tickSize = opts.tickSize || Math.pow(10, -Math.min(6, Math.max(0, priceDecimals))) || 0.01;
@@ -396,45 +401,47 @@ export abstract class BasePositionTool extends BaseDrawingTool<PositionOptions> 
     const xLeft = x1;
     const xRight = x1 + w;
     const xMid = (xLeft + xRight) / 2;
+    const yMin = Math.min(yTarget, yStop, yEntry);
+    const yMax = Math.max(yTarget, yStop, yEntry);
 
-    // 1. Target handle or entire target line: handleIndex 1
-    if (
-      Math.hypot(px - xMid, py - yTarget) <= 14 ||
-      Math.hypot(px - xRight, py - yTarget) <= 14 ||
-      (px >= xLeft - 6 && px <= xRight + 6 && Math.abs(py - yTarget) <= 10)
-    ) {
+    // 1. Check explicit circular handles first so nearby edges never hijack handle grabs
+    if (Math.hypot(px - xLeft, py - yEntry) <= 11 || Math.hypot(px - xMid, py - yEntry) <= 11) {
+      return { hit: true, handleIndex: 0, cursor: 'move' };
+    }
+    if (Math.hypot(px - xRight, py - yEntry) <= 11) {
+      return { hit: true, handleIndex: 3, cursor: 'ew-resize' };
+    }
+    if (Math.hypot(px - xMid, py - yTarget) <= 11 || Math.hypot(px - xRight, py - yTarget) <= 11) {
       return { hit: true, handleIndex: 1, cursor: 'ns-resize' };
     }
-
-    // 2. Stop handle or entire stop line: handleIndex 2
-    if (
-      Math.hypot(px - xMid, py - yStop) <= 14 ||
-      Math.hypot(px - xRight, py - yStop) <= 14 ||
-      (px >= xLeft - 6 && px <= xRight + 6 && Math.abs(py - yStop) <= 10)
-    ) {
+    if (Math.hypot(px - xMid, py - yStop) <= 11 || Math.hypot(px - xRight, py - yStop) <= 11) {
       return { hit: true, handleIndex: 2, cursor: 'ns-resize' };
     }
 
-    // 3. Width handle or right edge: handleIndex 3
-    const yMin = Math.min(yTarget, yStop, yEntry);
-    const yMax = Math.max(yTarget, yStop, yEntry);
-    if (
-      Math.hypot(px - xRight, py - yEntry) <= 14 ||
-      (Math.abs(px - xRight) <= 8 && py >= yMin - 6 && py <= yMax + 6)
-    ) {
-      return { hit: true, handleIndex: 3, cursor: 'ew-resize' };
-    }
+    const profitTol = Math.max(4, Math.min(8, Math.abs(yEntry - yTarget) * 0.3));
+    const stopTol = Math.max(4, Math.min(8, Math.abs(yEntry - yStop) * 0.3));
 
-    // 4. Entry handle or entry line: handleIndex 0
-    if (
-      Math.hypot(px - xLeft, py - yEntry) <= 14 ||
-      Math.hypot(px - xMid, py - yEntry) <= 14 ||
-      (px >= xLeft - 6 && px <= xRight + 6 && Math.abs(py - yEntry) <= 8)
-    ) {
+    // 2. Entry line (move whole position smoothly)
+    if (px >= xLeft - 6 && px <= xRight + 6 && Math.abs(py - yEntry) <= 7) {
       return { hit: true, handleIndex: 0, cursor: 'move' };
     }
 
-    // 5. Body hit: handleIndex -1
+    // 3. Target line: handleIndex 1
+    if (px >= xLeft - 6 && px <= xRight + 6 && Math.abs(py - yTarget) <= profitTol) {
+      return { hit: true, handleIndex: 1, cursor: 'ns-resize' };
+    }
+
+    // 4. Stop line: handleIndex 2
+    if (px >= xLeft - 6 && px <= xRight + 6 && Math.abs(py - yStop) <= stopTol) {
+      return { hit: true, handleIndex: 2, cursor: 'ns-resize' };
+    }
+
+    // 5. Right edge width resize: handleIndex 3 (only when comfortably away from small box center)
+    if (Math.abs(px - xRight) <= 6 && py >= yMin - 4 && py <= yMax + 4) {
+      return { hit: true, handleIndex: 3, cursor: 'ew-resize' };
+    }
+
+    // 6. Body hit: handleIndex -1 (easy whole-tool drag)
     if (px >= xLeft && px <= xRight && py >= yMin && py <= yMax) {
       return { hit: true, handleIndex: -1, cursor: 'grab' };
     }

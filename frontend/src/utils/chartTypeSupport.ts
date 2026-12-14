@@ -1,5 +1,12 @@
 import type { ChartType } from '../store/syncStore';
-import { getProviderFromSymbol, getProviderDisplayName } from './timeframeSupport';
+import {
+  getProviderFromSymbol,
+  getProviderDisplayName,
+  L2_CAPABLE_PROVIDERS,
+  isL2ProviderKey,
+} from './timeframeSupport';
+
+export { L2_CAPABLE_PROVIDERS };
 
 export interface ChartTypeSupportResult {
   supported: boolean;
@@ -8,28 +15,23 @@ export interface ChartTypeSupportResult {
   reason?: string;
 }
 
-const L2_CAPABLE_PROVIDERS = new Set<string>([
-  'DATABRIDGE',
-  'BRIDGE',
-  'L2FEED',
-]);
-
 /**
  * Checks whether a chart type is supported by the active symbol's data provider.
- * For example, 'footprint' requires a Level 2 orderflow feed with aggressive ticks/depth.
+ * 'footprint' and 'heatmap' require a Level 2 orderflow feed with aggressive ticks/depth.
  */
 export function isChartTypeSupported(symbol: string, chartType: ChartType): ChartTypeSupportResult {
   const provider = getProviderFromSymbol(symbol);
   const providerDisplay = getProviderDisplayName(provider);
 
-  if (chartType === 'footprint') {
-    const isL2 = L2_CAPABLE_PROVIDERS.has(provider.toUpperCase());
+  if (chartType === 'footprint' || chartType === 'heatmap') {
+    const isL2 = isL2ProviderKey(provider);
     if (!isL2) {
+      const label = chartType === 'heatmap' ? 'L2 Heatmap' : 'Footprint';
       return {
         supported: false,
         provider,
         providerDisplay,
-        reason: `Footprint requires Level 2 orderflow feed (e.g. DataBridge). ${providerDisplay} is Level 1 only.`,
+        reason: `${label} requires Level 2 orderflow feed (e.g. DataBridge). ${providerDisplay} is Level 1 only.`,
       };
     }
   }

@@ -63,10 +63,14 @@ export const SaveTemplateModal: React.FC<SaveTemplateModalProps> = ({
   return createPortal(
     <div
       className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/60 backdrop-blur-[2px]"
+      onPointerDown={(e) => e.stopPropagation()}
+      onMouseDown={(e) => e.stopPropagation()}
       onClick={onClose}
     >
       <div
         className="w-[340px] bg-[#1e222d] border border-[#2a2e39] rounded-lg shadow-2xl overflow-hidden text-[#d1d4dc] text-sm animate-in fade-in zoom-in-95 duration-150"
+        onPointerDown={(e) => e.stopPropagation()}
+        onMouseDown={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}

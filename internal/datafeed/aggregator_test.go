@@ -2,6 +2,7 @@ package datafeed
 
 import (
 	"testing"
+	"time"
 )
 
 func TestResolutionToSeconds(t *testing.T) {
@@ -90,5 +91,70 @@ func TestLiveAggregator(t *testing.T) {
 	c3 := agg.UpdateTick(98.0, 85)
 	if c3.Low != 98 || c3.Close != 98 || c3.Volume != 3 {
 		t.Errorf("Unexpected c3: %+v", c3)
+	}
+}
+
+func TestSessionBucketTime_CME4H(t *testing.T) {
+	// Winter (EST = UTC-5): 18:00 EST = 23:00 UTC, 22:00 EST = 03:00 UTC
+	estOpen := time.Date(2026, 12, 9, 23, 0, 0, 0, time.UTC).Unix()
+	estInsideFirst := time.Date(2026, 12, 10, 2, 59, 0, 0, time.UTC).Unix()
+	estSecond := time.Date(2026, 12, 10, 3, 0, 0, 0, time.UTC).Unix()
+
+	if got := SessionBucketTime(estOpen, "4h", "CME:NQ"); got != estOpen {
+		t.Errorf("EST 18:00 open: got %d, want %d", got, estOpen)
+	}
+	if got := SessionBucketTime(estInsideFirst, "4h", "CME:NQ"); got != estOpen {
+		t.Errorf("EST 21:59 inside first 4h bar: got %d, want %d", got, estOpen)
+	}
+	if got := SessionBucketTime(estSecond, "4h", "CME:NQ"); got != estSecond {
+		t.Errorf("EST 22:00 second 4h bar: got %d, want %d", got, estSecond)
+	}
+
+	// Summer (EDT = UTC-4): 18:00 EDT = 22:00 UTC, 22:00 EDT = 02:00 UTC
+	edtOpen := time.Date(2026, 7, 9, 22, 0, 0, 0, time.UTC).Unix()
+	edtInsideFirst := time.Date(2026, 7, 10, 1, 59, 0, 0, time.UTC).Unix()
+	edtSecond := time.Date(2026, 7, 10, 2, 0, 0, 0, time.UTC).Unix()
+
+	if got := SessionBucketTime(edtOpen, "4h", "CME:NQ"); got != edtOpen {
+		t.Errorf("EDT 18:00 open: got %d, want %d", got, edtOpen)
+	}
+	if got := SessionBucketTime(edtInsideFirst, "4h", "CME:NQ"); got != edtOpen {
+		t.Errorf("EDT 21:59 inside first 4h bar: got %d, want %d", got, edtOpen)
+	}
+	if got := SessionBucketTime(edtSecond, "4h", "CME:NQ"); got != edtSecond {
+		t.Errorf("EDT 22:00 second 4h bar: got %d, want %d", got, edtSecond)
+	}
+
+	// Non-CME crypto stays UTC-midnight aligned
+	cryptoOpen := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC).Unix()
+	if got := SessionBucketTime(estInsideFirst, "4h", "BINANCE:BTCUSDT"); got != cryptoOpen {
+		t.Errorf("Crypto 4h should stay UTC aligned: got %d, want %d", got, cryptoOpen)
+	}
+}
+
+func TestSessionBucketTime_CMEDailyWeeklyMonthly(t *testing.T) {
+	// CME 1D opens 18:00 NY prev evening (Dec 9 23:00 UTC), 1W opens Sunday 18:00 NY (Dec 6 23:00 UTC),
+	// 1M opens Nov 30 18:00 NY (Nov 30 23:00 UTC).
+	wantDaily := time.Date(2026, 12, 9, 23, 0, 0, 0, time.UTC).Unix()
+	wantWeekly := time.Date(2026, 12, 6, 23, 0, 0, 0, time.UTC).Unix()
+	wantMonthly := time.Date(2026, 11, 30, 23, 0, 0, 0, time.UTC).Unix()
+
+	samples := []int64{
+		time.Date(2026, 12, 9, 23, 5, 0, 0, time.UTC).Unix(),  // 18:05 EST Dec 9 (Dec 10 session open)
+		time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC).Unix(),  // 19:00 EST Dec 9 (UTC midnight)
+		time.Date(2026, 12, 10, 6, 0, 0, 0, time.UTC).Unix(),  // 01:00 EST Dec 10 (overnight session history)
+		time.Date(2026, 12, 10, 20, 30, 0, 0, time.UTC).Unix(), // 15:30 EST Dec 10 (RTH close)
+	}
+
+	for _, ts := range samples {
+		if got := SessionBucketTime(ts, "1D", "CME:NQ"); got != wantDaily {
+			t.Errorf("1D ts=%d: got %d, want %d", ts, got, wantDaily)
+		}
+		if got := SessionBucketTime(ts, "1W", "CME:NQ"); got != wantWeekly {
+			t.Errorf("1W ts=%d: got %d, want %d", ts, got, wantWeekly)
+		}
+		if got := SessionBucketTime(ts, "1M", "CME:NQ"); got != wantMonthly {
+			t.Errorf("1M ts=%d: got %d, want %d", ts, got, wantMonthly)
+		}
 	}
 }

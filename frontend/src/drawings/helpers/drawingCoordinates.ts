@@ -180,6 +180,25 @@ export function snapToCandleOHLC(
 }
 
 /**
+ * Infers the typical bar duration in seconds across recent candles using the median positive delta,
+ * avoiding distortion from weekend or overnight session gaps.
+ */
+export function inferBarIntervalSec(candles: Candle[]): number {
+  if (!candles || candles.length < 2) return 60;
+  const startIdx = Math.max(1, candles.length - 24);
+  const deltas: number[] = [];
+  for (let i = startIdx; i < candles.length; i++) {
+    const dt = candles[i].time - candles[i - 1].time;
+    if (dt > 0 && Number.isFinite(dt)) {
+      deltas.push(dt);
+    }
+  }
+  if (deltas.length === 0) return 60;
+  deltas.sort((a, b) => a - b);
+  return Math.max(1, deltas[Math.floor(deltas.length / 2)]);
+}
+
+/**
  * Convert LogicalAnchor (time, price) to Canvas Coordinates (x, y).
  */
 export function anchorToCanvas(
@@ -209,7 +228,7 @@ export function anchorToCanvas(
   if (candles.length > 0) {
     const first = candles[0];
     const last = candles[candles.length - 1];
-    const barDt = candles.length >= 2 ? Math.max(1, last.time - candles[candles.length - 2].time) : 60;
+    const barDt = inferBarIntervalSec(candles);
 
     // Case A: Future extrapolation
     if (anchor.time >= last.time) {
@@ -315,7 +334,7 @@ export function canvasToAnchor(
       const logical = chart.timeScale().coordinateToLogical(x);
       if (logical !== null && !isNaN(logical as number)) {
         const N = candles.length;
-        const barDt = N >= 2 ? Math.max(1, candles[N - 1].time - candles[N - 2].time) : 60;
+        const barDt = inferBarIntervalSec(candles);
         const intLog = Math.floor(logical as number);
 
         const x0 = chart.timeScale().logicalToCoordinate(intLog as Logical) as number | null;

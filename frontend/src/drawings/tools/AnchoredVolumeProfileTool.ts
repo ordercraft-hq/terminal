@@ -567,47 +567,146 @@ export class AnchoredVolumeProfileTool extends BaseDrawingTool<AVPOptions> {
   ): HitTestResult | null {
     if (!drawing.anchors || drawing.anchors.length < 1) return null;
 
+    const timeScale = ctx.chart.timeScale();
     const series = ctx.series;
     const opts: AVPOptions = (drawing.options as AVPOptions) || this.getDefaultOptions();
 
     const p0 = ctx.anchorToCoordinates(drawing.anchors[0]);
     if (!p0) return null;
 
-    // 1. Hit-test vertex handle at anchor point (radius <= 16px)
-    if (Math.hypot(px - p0.x, py - p0.y) <= 16) {
+    // 1. Hit-test vertex handle at anchor point (radius <= 14px)
+    if (Math.hypot(px - p0.x, py - p0.y) <= 14) {
       return { hit: true, handleIndex: 0, cursor: 'grab' };
     }
 
     const profile = this.getOrComputeProfile(drawing, ctx.candles, opts);
-    let boxTop = p0.y - 50;
-    let boxBottom = p0.y + 50;
+    if (!profile || !series) return null;
 
-    if (profile && series) {
-      try {
-        const yMinBox = series.priceToCoordinate(profile.maxPrice);
-        const yMaxBox = series.priceToCoordinate(profile.minPrice);
-        if (yMinBox !== null && yMaxBox !== null) {
-          boxTop = Math.min(yMinBox, yMaxBox);
-          boxBottom = Math.max(yMinBox, yMaxBox);
-        }
-      } catch {}
-    }
-
-    // 2. Hit-test strictly inside volume histogram profile area (right or left edge)
     const isRightPlacement = (opts.placement || 'right') === 'right';
     const widthPercent = typeof opts.widthPercent === 'number' ? opts.widthPercent : 30;
     const maxBarWidth = ctx.width * (widthPercent / 100);
+    const lineStartX = isRightPlacement ? ctx.width - maxBarWidth : 0;
+    const lineEndX = isRightPlacement ? ctx.width : maxBarWidth;
 
-    if (isRightPlacement) {
-      const profileLeft = ctx.width - maxBarWidth - 8;
-      if (px >= profileLeft && px <= ctx.width + 4 && py >= boxTop - 4 && py <= boxBottom + 4) {
-        return { hit: true, handleIndex: -1, cursor: 'pointer' };
+    // 2. Hit-test strictly inside rendered histogram bars (never empty gaps or unused row width)
+    if (opts.showVolumeProfile !== false && profile.bins.length > 0) {
+      let maxVol = 0;
+      for (const b of profile.bins) {
+        if (b.totalVolume > maxVol) maxVol = b.totalVolume;
       }
-    } else {
-      const profileRight = maxBarWidth + 8;
-      if (px >= 0 && px <= profileRight && py >= boxTop - 4 && py <= boxBottom + 4) {
-        return { hit: true, handleIndex: -1, cursor: 'pointer' };
+
+      if (maxVol > 0) {
+        for (const bin of profile.bins) {
+          if (bin.totalVolume <= 0) continue;
+          const barWidth = (bin.totalVolume / maxVol) * maxBarWidth;
+          if (barWidth <= 0) continue;
+
+          const yTop = series.priceToCoordinate(bin.high);
+          const yBottom = series.priceToCoordinate(bin.low);
+          if (yTop === null || yBottom === null) continue;
+
+          const barY = Math.min(yTop, yBottom);
+          const barHeight = Math.max(1, Math.abs(yBottom - yTop) - 0.5);
+          if (py < barY || py > barY + barHeight) continue;
+
+          if (isRightPlacement) {
+            if (px >= ctx.width - barWidth && px <= ctx.width + 2) {
+              return { hit: true, handleIndex: -1, cursor: 'pointer' };
+            }
+          } else if (px >= -2 && px <= barWidth) {
+            return { hit: true, handleIndex: -1, cursor: 'pointer' };
+          }
+        }
       }
+    }
+
+    // 3. Shaded Histogram Box is only selectable if user configured a visible box fill
+    const boxColor = opts.histogramBoxColor;
+    if (boxColor && boxColor !== 'transparent' && boxColor !== 'rgba(0, 0, 0, 0)') {
+      const yMinBox = series.priceToCoordinate(profile.maxPrice);
+      const yMaxBox = series.priceToCoordinate(profile.minPrice);
+      if (yMinBox !== null && yMaxBox !== null) {
+        const boxTop = Math.min(yMinBox, yMaxBox);
+        const boxBottom = Math.max(yMinBox, yMaxBox);
+        const lastCandle = ctx.candles && ctx.candles.length > 0 ? ctx.candles[ctx.candles.length - 1] : null;
+        let xLive: number | null = null;
+        if (lastCandle) {
+          xLive = ctx.anchorToCoordinates({ time: lastCandle.time, price: drawing.anchors[0].price })?.x ?? null;
+          if (xLive === null) {
+            try {
+              xLive = timeScale.timeToCoordinate(lastCandle.time as any);
+            } catch {}
+          }
+        }
+        const xRight = xLive !== null && !isNaN(xLive) ? Math.max(p0.x + 10, xLive) : ctx.width;
+        if (px >= p0.x && px <= xRight && py >= boxTop && py <= boxBottom) {
+          return { hit: true, handleIndex: -1, cursor: 'pointer' };
+        }
+      }
+    }
+
+    // 4. Hit-test rendered POC / VAH / VAL horizontal level lines
+    const checkHLine = (price: number): boolean => {
+      const yLine = series.priceToCoordinate(price);
+      if (yLine === null) return false;
+      return Math.abs(py - yLine) <= 5 && px >= lineStartX - 2 && px <= lineEndX + 2;
+    };
+
+    if (opts.showPOC !== false && checkHLine(profile.pocPrice)) {
+      return { hit: true, handleIndex: -1, cursor: 'pointer' };
+    }
+    if (opts.showVAH && checkHLine(profile.vahPrice)) {
+      return { hit: true, handleIndex: -1, cursor: 'pointer' };
+    }
+    if (opts.showVAL && checkHLine(profile.valPrice)) {
+      return { hit: true, handleIndex: -1, cursor: 'pointer' };
+    }
+
+    // 5. Hit-test Developing POC / Developing VA lines when enabled
+    const pointToSeg = (x1: number, y1: number, x2: number, y2: number): number => {
+      const l2 = (x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1);
+      if (l2 === 0) return Math.hypot(px - x1, py - y1);
+      const t = Math.max(0, Math.min(1, ((px - x1) * (x2 - x1) + (py - y1) * (y2 - y1)) / l2));
+      return Math.hypot(px - (x1 + t * (x2 - x1)), py - (y1 + t * (y2 - y1)));
+    };
+
+    if (opts.showDevelopingPOC && profile.devPOC && profile.devPOC.length > 1) {
+      let prevX: number | null = null;
+      let prevY: number | null = null;
+      for (let i = 0; i < profile.devPOC.length; i++) {
+        const pt = profile.devPOC[i];
+        const x = timeScale.timeToCoordinate(pt.time as any);
+        const y = series.priceToCoordinate(pt.price);
+        if (x === null || y === null) continue;
+        if (prevX !== null && prevY !== null) {
+          if (pointToSeg(prevX, prevY, x, prevY) <= 5 || pointToSeg(x, prevY, x, y) <= 5) {
+            return { hit: true, handleIndex: -1, cursor: 'pointer' };
+          }
+        }
+        prevX = x;
+        prevY = y;
+      }
+    }
+
+    const checkSeriesLine = (pts?: { time: number; price: number }[]): boolean => {
+      if (!pts || pts.length <= 1) return false;
+      let prevX: number | null = null;
+      let prevY: number | null = null;
+      for (let i = 0; i < pts.length; i++) {
+        const x = timeScale.timeToCoordinate(pts[i].time as any);
+        const y = series.priceToCoordinate(pts[i].price);
+        if (x === null || y === null) continue;
+        if (prevX !== null && prevY !== null && pointToSeg(prevX, prevY, x, y) <= 5) {
+          return true;
+        }
+        prevX = x;
+        prevY = y;
+      }
+      return false;
+    };
+
+    if (opts.showDevelopingVA && (checkSeriesLine(profile.devVAH) || checkSeriesLine(profile.devVAL))) {
+      return { hit: true, handleIndex: -1, cursor: 'pointer' };
     }
 
     return null;

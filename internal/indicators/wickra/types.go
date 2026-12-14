@@ -12,6 +12,7 @@ const (
 	InputTypeBoolean InputType = "boolean"
 	InputTypeSelect  InputType = "select"
 	InputTypeString  InputType = "string"
+	InputTypeColor   InputType = "color"
 )
 
 // SelectOption defines a discrete value option for select inputs.
@@ -22,24 +23,28 @@ type SelectOption struct {
 
 // InputSchema defines a configurable input parameter for an indicator.
 type InputSchema struct {
-	ID      string         `json:"id"`
-	Name    string         `json:"name"`
-	Type    InputType      `json:"type"`
-	Default interface{}    `json:"default"`
-	Min     *float64       `json:"min,omitempty"`
-	Max     *float64       `json:"max,omitempty"`
-	Step    *float64       `json:"step,omitempty"`
-	Options []SelectOption `json:"options,omitempty"`
+	ID          string         `json:"id"`
+	Name        string         `json:"name"`
+	Description string         `json:"description,omitempty"`
+	Subtext     string         `json:"subtext,omitempty"`
+	RequiresL2  bool           `json:"requiresL2,omitempty"`
+	Type        InputType      `json:"type"`
+	Default     interface{}    `json:"default"`
+	Min         *float64       `json:"min,omitempty"`
+	Max         *float64       `json:"max,omitempty"`
+	Step        *float64       `json:"step,omitempty"`
+	Options     []SelectOption `json:"options,omitempty"`
 }
 
 // PlotType defines how a plot stream is rendered in lightweight-charts.
 type PlotType string
 
 const (
-	PlotTypeLine      PlotType = "line"
-	PlotTypeStepLine  PlotType = "stepline"
-	PlotTypeHistogram PlotType = "histogram"
-	PlotTypeCross     PlotType = "cross"
+	PlotTypeLine        PlotType = "line"
+	PlotTypeStepLine    PlotType = "stepline"
+	PlotTypeHistogram   PlotType = "histogram"
+	PlotTypeCandlestick PlotType = "candlestick"
+	PlotTypeCross       PlotType = "cross"
 	PlotTypeCircles   PlotType = "circles"
 	PlotTypeBandFill  PlotType = "band_fill"
 	PlotTypeMarker    PlotType = "marker"
